@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+*.pdf
+data.md
+overview.md
+data/
+slides/
+exercises/
+openspec/
+student_baseline_code.py
+artifacts/
+tmp/
+.claude/
+docs/
