@@ -1,0 +1,19 @@
+# Course baseline: 2 edge-aware message-passing rounds, mean pooling, no node identity.
+name: baseline
+seed: 42
+device: cuda          # falls back to cpu when no GPU is found
+use_holdout: true     # false = also train on the test-like holdout (final submission)
+model:
+  name: baseline_edge_gnn
+  hidden_dim: 32
+  num_layers: 2       # the course baseline intends 2 (NUM_LAYERS); its code built only 1
+  dropout: 0.1
+  pooling: mean
+  use_node_id: false
+train:
+  batch_size: 32
+  lr: 0.001
+  weight_decay: 0.0001
+  max_epochs: 600     # 200 was hit by every fold of the first baseline run
+  patience: 20
+  val_fraction: 0.1   # share of the training folds used only for early stopping

@@ -1,0 +1,85 @@
+"""Tests for training: single-model fit, cross-validation runs and device choice."""
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from sklearn.metrics import roc_auc_score
+
+from bnp import data, models, training
+
+TRAIN_CONFIG = {"batch_size": 16, "lr": 0.01, "weight_decay": 0.0, "max_epochs": 15,
+                "patience": 15, "val_fraction": 0.25}
+CPU = torch.device("cpu")
+
+
+@pytest.fixture(name="graphs")
+def fixture_graphs(data_dir: Path) -> tuple[list, list]:
+    """Loaded synthetic train and test graphs."""
+    return data.load_dataset(data_dir)
+
+
+def test_fit_one(graphs: tuple) -> None:
+    """Loss goes down on a learnable task and the best epoch's weights are kept."""
+    train, _ = graphs
+    training.seed_everything(0)
+    model = models.BaselineEdgeGNN(hidden_dim=16, use_node_id=True)
+    history = training.fit_one(model, train[:45], train[45:], TRAIN_CONFIG, CPU, seed=0)
+    assert history.train_loss.iloc[-1] < history.train_loss.iloc[0]
+    labels = [g.y.item() for g in train[45:]]
+    final_auc = roc_auc_score(labels, training.predict(model, train[45:], CPU))
+    assert np.isclose(final_auc, history.val_auroc.max())
+
+
+def test_seed_everything_repeats(graphs: tuple) -> None:
+    """Same seed, same model and same training result on CPU."""
+    train, _ = graphs
+    predictions = []
+    for _ in range(2):
+        training.seed_everything(3)
+        model = models.BaselineEdgeGNN(hidden_dim=8)
+        training.fit_one(model, train[:40], train[40:], {**TRAIN_CONFIG, "max_epochs": 2}, CPU, 3)
+        predictions.append(training.predict(model, train, CPU))
+    assert np.allclose(predictions[0], predictions[1])
+
+
+def test_resolve_device() -> None:
+    """CPU is used when asked, or when the GPU is asked for but missing."""
+    assert training.resolve_device("cpu").type == "cpu"
+    expected = "cuda" if torch.cuda.is_available() else "cpu"
+    assert training.resolve_device("cuda").type == expected
+
+
+def make_config(use_holdout: bool) -> dict:
+    """Small CPU run config."""
+    return {"name": "test_run", "seed": 0, "device": "cpu", "use_holdout": use_holdout,
+            "model": {"name": "baseline_edge_gnn", "hidden_dim": 8, "use_node_id": True},
+            "train": {**TRAIN_CONFIG, "max_epochs": 3}}
+
+
+@pytest.mark.parametrize("use_holdout", [True, False])
+def test_run_cv(graphs: tuple, monkeypatch: pytest.MonkeyPatch, use_holdout: bool) -> None:
+    """Each scored graph gets one out-of-fold prediction from a model that never saw it."""
+    train, test = graphs
+    splits, _ = data.make_splits(train, test, n_folds=2, holdout_fraction=0.2, seed=0)
+    seen = []  # graphs each fold model trained or early-stopped on
+    original_fit = training.fit_one
+
+    def recording_fit(model, fit, val, *args):
+        seen.append({id(g) for g in fit + val})
+        return original_fit(model, fit, val, *args)
+
+    monkeypatch.setattr(training, "fit_one", recording_fit)
+    results = training.run_cv(train, test, splits, make_config(use_holdout), CPU)
+
+    holdout = splits.holdout.to_numpy() if use_holdout else np.zeros(len(train), bool)
+    oof = results["oof"]
+    assert sorted(oof.id) == list(np.flatnonzero(~holdout))
+    for fold, ids in oof.groupby("fold").id:
+        assert not seen[fold] & {id(train[i]) for i in ids}
+    assert all(not s & {id(train[i]) for i in np.flatnonzero(holdout)} for s in seen)
+    assert len(results["test"]) == len(test) and results["test"].prediction.between(0, 1).all()
+    assert len(results["holdout"]) == holdout.sum()
+    metrics = results["metrics"]
+    assert len(metrics["fold_auroc"]) == 2 and 0 <= metrics["oof_auroc"] <= 1
+    assert (metrics["holdout_auroc"] is None) != use_holdout

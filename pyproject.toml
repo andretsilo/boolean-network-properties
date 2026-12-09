@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bnp"
+version = "0.1.0"
+description = "Graph learning to predict Boolean network properties (course Kaggle competition)"
+requires-python = ">=3.12"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["test"]
+
+[tool.pylint.main]
+source-roots = ["src"]
+
+[tool.pylint.format]
+max-line-length = 100
+
+[tool.pylint.typecheck]
+generated-members = ["torch.*"]
+
+[tool.pylint."messages control"]
+# configs pass many hyperparameters; fold loops need many locals
+disable = ["too-many-arguments", "too-many-positional-arguments", "too-many-locals"]
