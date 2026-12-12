@@ -3,7 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch_geometric.data import Batch
+from torch_geometric.data import Batch, Data
 
 from bnp import data
 
@@ -62,12 +62,44 @@ def test_select_holdout() -> None:
 
 
 def test_make_splits(data_dir: Path) -> None:
-    """Holdout graphs get fold -1, the rest are folded; groups stay whole everywhere."""
+    """Graphs in either holdout get fold -1, the rest are folded; groups stay whole everywhere."""
     train, test = data.load_dataset(data_dir)
-    splits, test_scores = data.make_splits(train, test, n_folds=3, holdout_fraction=0.2, seed=0)
-    assert list(splits.columns) == ["id", "label", "group", "fold", "test_likeness", "holdout"]
+    splits, test_scores = data.make_splits(train, test, n_folds=3, holdout_fraction=0.2, seed=0,
+                                           n_shift_edges=5)
+    assert list(splits.columns) == ["id", "label", "group", "fold", "test_likeness", "holdout",
+                                    "shift_score", "shift_holdout"]
     assert len(test_scores) == len(test)
-    assert (splits.fold[splits.holdout] == -1).all()
-    assert sorted(splits.fold[~splits.holdout].unique()) == [0, 1, 2]
-    assert 0.2 <= splits.holdout.mean() < 0.3
+    in_holdout = splits.holdout | splits.shift_holdout
+    assert (splits.fold[in_holdout] == -1).all()
+    assert sorted(splits.fold[~in_holdout].unique()) == [0, 1, 2]
+    for flag in ("holdout", "shift_holdout"):
+        assert 0.2 <= splits[flag].mean() < 0.3
+        assert (splits.groupby("group")[flag].nunique() == 1).all()
     assert (splits.groupby("group").fold.nunique() == 1).all()
+    # the edge-shift holdout takes the highest scores
+    assert splits.shift_score[splits.shift_holdout].min() >= \
+        splits.shift_score[~splits.shift_holdout].max()
+
+
+def graph_with_edges(edges: list[tuple[int, int]]) -> Data:
+    """Graph over 53 nodes with the given activating edges."""
+    return Data(edge_index=torch.tensor(edges, dtype=torch.long).T.reshape(2, -1),
+                edge_attr=torch.ones(len(edges), 3), num_nodes=data.N_NODES)
+
+
+def test_shifted_edges_and_score() -> None:
+    """An edge in all test graphs and no train graph ranks first; the score counts them."""
+    train = [graph_with_edges([(0, 1)]), graph_with_edges([(0, 1), (2, 3)])]
+    test = [graph_with_edges([(4, 5), (2, 3)]), graph_with_edges([(2, 3), (4, 5)])]
+    edges = data.shifted_edges(train, test, k=2)
+    assert edges.tolist() == [4 * data.N_NODES + 5, 2 * data.N_NODES + 3]
+    scores = data.edge_shift_score(train + test, edges)
+    assert scores.tolist() == [0, 1, 2, 2]
+
+
+def test_edge_types() -> None:
+    """The 8 (sign, necessary, sufficient) combinations get 8 distinct types in 0..7."""
+    combos = torch.tensor([[s, n, f] for s in (1., -1.) for n in (0., 1.) for f in (0., 1.)])
+    types = data.edge_types(combos)
+    assert types.dtype == torch.long
+    assert sorted(types.tolist()) == list(range(8))

@@ -21,7 +21,7 @@ Put the competition files in `data/` (`train_graphs.pt`, `train_labels.csv`, `te
 ## How to run
 
 ```bash
-# 1. validation splits, once (grouped folds + test-like holdout)
+# 1. validation splits, once (grouped folds + test-like and edge-shift holdouts)
 python scripts/prepare_splits.py
 
 # 2. cross-validate a model config -> artifacts/runs/<name>/
@@ -37,10 +37,16 @@ reproducible.
 ## Validation
 
 Many train graphs are exact duplicates and about half of the test set has wirings unlike the
-training set (see `notebooks/01_eda.ipynb`). Every model is therefore scored twice:
+training set (see `notebooks/01_eda.ipynb`). Every model is therefore scored three times:
 
 - **CV AUROC**: 5-fold cross-validation where duplicates share a fold.
-- **Holdout AUROC**: on the 10% of train graphs that look most like the test set.
+- **Test-like AUROC**: on the 10% of train graphs that look most like the test set.
+- **Edge-shift AUROC**: on the 10% of train graphs with the most "shifted" edges (common in test,
+  rare in train), never trained on. It measures extrapolation to unseen edges and is harsher than
+  Kaggle (see `experiments/02-shift-validation/OUTCOME.md`).
+
+Both holdouts are excluded from training during experiments; final submissions train on all
+graphs.
 
 ## Repository
 

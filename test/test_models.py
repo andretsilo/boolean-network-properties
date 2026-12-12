@@ -3,9 +3,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from torch_geometric.data import Batch
+from torch_geometric.data import Batch, Data
+from torch_geometric.nn import RGCNConv
 
-from bnp import data, models
+from bnp import data, fileio, models
 
 
 @pytest.fixture(name="batch")
@@ -41,3 +42,69 @@ def test_build_model() -> None:
     assert isinstance(model, models.BaselineEdgeGNN)
     with pytest.raises(KeyError, match="baseline_edge_gnn"):
         models.build_model({"name": "does_not_exist"})
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("use_node_id", [False, True])
+def test_relational_interface(batch: Batch, reverse: bool, use_node_id: bool) -> None:
+    """One finite logit per graph (also without edges) and gradients reach every parameter."""
+    torch.manual_seed(0)
+    model = models.RelationalGNN(hidden_dim=8, num_layers=2, reverse=reverse,
+                                 use_node_id=use_node_id)
+    logits = model(batch)
+    assert logits.shape == (7,) and torch.isfinite(logits).all()
+    logits.sum().backward()
+    assert all(p.grad is not None for p in model.parameters())
+
+
+def one_graph(edges: list[tuple[int, int, float, float, float]]) -> Batch:
+    """Batch of one graph from rows (source, target, sign, necessary, sufficient)."""
+    rows = torch.tensor(edges, dtype=torch.float)
+    graph = Data(edge_index=rows[:, :2].long().T, edge_attr=rows[:, 2:], num_nodes=data.N_NODES,
+                 node_id=torch.arange(data.N_NODES))
+    return Batch.from_data_list([graph])
+
+
+def test_relational_uses_edge_type_and_counts() -> None:
+    """One changed necessary flag, or one more input of the same type, changes the output."""
+    torch.manual_seed(0)
+    model = models.RelationalGNN(hidden_dim=8).eval()
+    base = model(one_graph([(0, 2, 1, 0, 0), (3, 4, 1, 0, 0)]))
+    flipped = model(one_graph([(0, 2, 1, 1, 0), (3, 4, 1, 0, 0)]))
+    extra = model(one_graph([(0, 2, 1, 0, 0), (3, 4, 1, 0, 0), (1, 2, 1, 0, 0)]))
+    assert not torch.allclose(base, flipped)
+    assert not torch.allclose(base, extra)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_relational_reverse_messages(reverse: bool) -> None:
+    """With reverse messages, the source of the only edge a->b hears from b after one layer."""
+    torch.manual_seed(0)
+    model = models.RelationalGNN(hidden_dim=8, num_layers=1, reverse=reverse)
+    states = model.node_states(one_graph([(0, 1, 1, 0, 0)]))
+    states[0].sum().backward()
+    heard_from_target = model.node_emb.weight.grad[1].abs().sum() > 0
+    assert heard_from_target == reverse
+
+
+CONFIGS = sorted((Path(__file__).parents[1] / "configs").glob("*.yaml"))
+
+
+def test_typed_conv_matches_rgcn() -> None:
+    """The fast typed convolution computes the same update as PyG RGCNConv with summed inputs."""
+    torch.manual_seed(0)
+    x, edge_index = torch.randn(6, 4), torch.tensor([[0, 1, 2, 3, 3], [1, 2, 0, 1, 5]])
+    types = torch.tensor([0, 1, 1, 2, 0])
+    fast, reference = models.TypedConv(4, 3), RGCNConv(4, 4, 3, aggr="add")
+    with torch.no_grad():
+        reference.weight.copy_(fast.relation.weight.T.reshape(4, 3, 4).transpose(0, 1))
+        reference.root.copy_(fast.root.weight.T)
+        reference.bias.copy_(fast.root.bias)
+    assert torch.allclose(fast(x, edge_index, types), reference(x, edge_index, types), atol=1e-6)
+
+
+@pytest.mark.parametrize("config", CONFIGS, ids=lambda p: p.stem)
+def test_configs_build(config: Path, batch: Batch) -> None:
+    """Every model config in `configs/` builds and runs on a batch."""
+    model = models.build_model(fileio.read(config)["model"])
+    assert model(batch).shape == (7,)

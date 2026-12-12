@@ -3,7 +3,7 @@ Load the competition graphs and build the validation splits.
 
 Validation is shaped by the EDA (`notebooks/01_eda.ipynb`): many train graphs are exact duplicates
 (they must share a fold), and part of the test set looks unlike the train set (so we keep a
-"test-like" holdout of the most test-like train graphs).
+"test-like" holdout and an "edge-shift" holdout of train graphs resembling it).
 
 Graph conventions: 53 nodes, `edge_index` `[2, n_edges]` with row 0 = source and row 1 = target,
 `edge_attr` `[n_edges, 3]` = (sign, necessary, sufficient).
@@ -47,6 +47,20 @@ def load_dataset(data_dir: str | Path) -> tuple[list[Data], list[Data]]:
         graph.edge_attr = graph.edge_attr.float()
         graph.node_id = torch.arange(graph.num_nodes)
     return train, test
+
+
+def edge_types(edge_attr: torch.Tensor) -> torch.Tensor:
+    """
+    Type of each edge, 0 to 7: `4 * inhibiting + 2 * necessary + sufficient`.
+
+    ### Inputs:
+    - `edge_attr`: `[n_edges, 3]` (sign, necessary, sufficient)
+
+    ### Outputs:
+    - `types`: long tensor `[n_edges]`
+    """
+    sign, necessary, sufficient = edge_attr.long().T
+    return 4 * (sign < 0).long() + 2 * necessary + sufficient
 
 
 def duplicate_groups(graphs: list[Data]) -> np.ndarray:
@@ -105,6 +119,26 @@ def edge_presence(graphs: list[Data]) -> np.ndarray:
     return presence
 
 
+def shifted_edges(train: list[Data], test: list[Data], k: int) -> np.ndarray:
+    """
+    The `k` edges whose share of test graphs exceeds their share of train graphs the most.
+
+    ### Inputs:
+    - `train`, `test`: train and test graphs
+    - `k`: number of edges to return
+
+    ### Outputs:
+    - `edges`: int array `[k]` of edge slots `source * 53 + target`, most shifted first
+    """
+    shift = edge_presence(test).mean(axis=0) - edge_presence(train).mean(axis=0)
+    return np.argsort(-shift, kind="stable")[:k]
+
+
+def edge_shift_score(graphs: list[Data], edges: np.ndarray) -> np.ndarray:
+    """Number of the given edge slots (see `shifted_edges`) present in each graph, `[n_graphs]`."""
+    return edge_presence(graphs)[:, edges].sum(axis=1).astype(int)
+
+
 def test_likeness(train: list[Data], test: list[Data], seed: int) -> tuple[np.ndarray, np.ndarray]:
     """
     Score how much each graph looks like a test graph (adversarial validation).
@@ -154,16 +188,21 @@ def select_holdout(scores: np.ndarray, groups: np.ndarray, fraction: float) -> n
 
 
 def make_splits(train: list[Data], test: list[Data], n_folds: int, holdout_fraction: float,
-                seed: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+                seed: int, n_shift_edges: int = 20) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Build all validation splits once: duplicate groups, test-like holdout and grouped folds.
+    Build all validation splits once: duplicate groups, two holdouts and grouped folds.
+
+    The test-like holdout takes the train graphs a classifier finds most test-like. The
+    edge-shift holdout takes the train graphs with the most "shifted" edges (common in test,
+    rare in train), imitating test graphs wired unlike the train set.
 
     ### Inputs:
     - `train`: train graphs with labels (from `load_dataset`)
     - `test`: test graphs
-    - `n_folds`: number of cross-validation folds over the non-holdout graphs
-    - `holdout_fraction`: share of train graphs held out as test-like, e.g. 0.1
+    - `n_folds`: number of cross-validation folds over the graphs outside both holdouts
+    - `holdout_fraction`: share of train graphs in each holdout, e.g. 0.1
     - `seed`: seed for test-likeness and folds
+    - `n_shift_edges`: number of shifted edges behind the edge-shift score
 
     ### Outputs:
     - `splits`: one row per train graph (schema below)
@@ -174,16 +213,22 @@ def make_splits(train: list[Data], test: list[Data], n_folds: int, holdout_fract
     - `id`: train graph position
     - `label`: 0/1
     - `group`: duplicate group id
-    - `fold`: 0 .. n_folds - 1, or -1 for holdout graphs
+    - `fold`: 0 .. n_folds - 1, or -1 for graphs in either holdout
     - `test_likeness`: adversarial score in [0, 1]
     - `holdout`: True for the test-like holdout
+    - `shift_score`: number of shifted edges in the graph
+    - `shift_holdout`: True for the edge-shift holdout
     """
     labels = np.array([graph.y.item() for graph in train]).astype(int)
     groups = duplicate_groups(train)
     train_scores, test_scores = test_likeness(train, test, seed)
     holdout = select_holdout(train_scores, groups, holdout_fraction)
+    shift_score = edge_shift_score(train, shifted_edges(train, test, n_shift_edges))
+    shift_holdout = select_holdout(shift_score.astype(float), groups, holdout_fraction)
+    folded = ~(holdout | shift_holdout)
     folds = np.full(len(train), -1)
-    folds[~holdout] = assign_folds(labels[~holdout], groups[~holdout], n_folds, seed)
+    folds[folded] = assign_folds(labels[folded], groups[folded], n_folds, seed)
     splits = pd.DataFrame({"id": np.arange(len(train)), "label": labels, "group": groups,
-                           "fold": folds, "test_likeness": train_scores, "holdout": holdout})
+                           "fold": folds, "test_likeness": train_scores, "holdout": holdout,
+                           "shift_score": shift_score, "shift_holdout": shift_holdout})
     return splits, pd.DataFrame({"id": np.arange(len(test)), "test_likeness": test_scores})

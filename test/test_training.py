@@ -61,7 +61,8 @@ def make_config(use_holdout: bool) -> dict:
 def test_run_cv(graphs: tuple, monkeypatch: pytest.MonkeyPatch, use_holdout: bool) -> None:
     """Each scored graph gets one out-of-fold prediction from a model that never saw it."""
     train, test = graphs
-    splits, _ = data.make_splits(train, test, n_folds=2, holdout_fraction=0.2, seed=0)
+    splits, _ = data.make_splits(train, test, n_folds=2, holdout_fraction=0.2, seed=0,
+                                 n_shift_edges=5)
     seen = []  # graphs each fold model trained or early-stopped on
     original_fit = training.fit_one
 
@@ -72,14 +73,19 @@ def test_run_cv(graphs: tuple, monkeypatch: pytest.MonkeyPatch, use_holdout: boo
     monkeypatch.setattr(training, "fit_one", recording_fit)
     results = training.run_cv(train, test, splits, make_config(use_holdout), CPU)
 
-    holdout = splits.holdout.to_numpy() if use_holdout else np.zeros(len(train), bool)
+    both = (splits.holdout | splits.shift_holdout).to_numpy()
+    holdout = both if use_holdout else np.zeros(len(train), bool)
     oof = results["oof"]
     assert sorted(oof.id) == list(np.flatnonzero(~holdout))
     for fold, ids in oof.groupby("fold").id:
         assert not seen[fold] & {id(train[i]) for i in ids}
     assert all(not s & {id(train[i]) for i in np.flatnonzero(holdout)} for s in seen)
     assert len(results["test"]) == len(test) and results["test"].prediction.between(0, 1).all()
-    assert len(results["holdout"]) == holdout.sum()
+    stored = results["holdout"]
+    assert sorted(stored.id) == list(np.flatnonzero(holdout))
+    assert list(stored.columns) == ["id", "holdout", "shift_holdout", "prediction"]
+    assert np.array_equal(stored.shift_holdout, splits.shift_holdout[stored.id])
     metrics = results["metrics"]
     assert len(metrics["fold_auroc"]) == 2 and 0 <= metrics["oof_auroc"] <= 1
     assert (metrics["holdout_auroc"] is None) != use_holdout
+    assert (metrics["shift_auroc"] is None) != use_holdout

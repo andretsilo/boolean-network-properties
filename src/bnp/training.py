@@ -95,22 +95,25 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
     Cross-validate one config: one model per fold, scored on the fold it never saw.
 
     Each fold model trains on the other folds minus an inner validation part (a share
-    `val_fraction` of them, used only for early stopping). With `use_holdout`, holdout graphs are
-    never trained on and every fold model predicts them; otherwise folds are rebuilt over all
-    graphs (final-submission mode). Test predictions are averaged over fold models.
+    `val_fraction` of them, used only for early stopping). With `use_holdout`, graphs of both
+    holdouts (test-like and edge-shift) are never trained on and every fold model predicts them;
+    otherwise folds are rebuilt over all graphs (final-submission mode). Test and holdout
+    predictions are averaged over fold models.
 
     ### Inputs:
     - `train`, `test`: graphs from `data.load_dataset`
-    - `splits`: table from `data.make_splits` (`id`, `label`, `group`, `fold`, `holdout`)
+    - `splits`: table from `data.make_splits` (`id`, `label`, `group`, `fold`, `holdout`,
+      `shift_holdout`)
     - `config`: run config with `seed`, `use_holdout`, `model` and `train` entries
     - `device`: training device
 
     ### Outputs:
     dict with:
     - `metrics`: `fold_auroc` (list), `mean_auroc`, `std_auroc`, `oof_auroc`, `holdout_auroc`
-      (None without holdout)
+      (test-like) and `shift_auroc` (edge-shift), both None without holdout
     - `oof`: DataFrame `id`, `fold`, `prediction` for every scored train graph
-    - `holdout`: DataFrame `id`, `prediction` (empty without holdout)
+    - `holdout`: DataFrame `id`, `holdout`, `shift_holdout`, `prediction` for every graph of
+      either holdout (empty without holdout)
     - `test`: DataFrame `id`, `prediction` for every test graph
     - `history`: per-epoch training history of all folds (`fold` column added)
 
@@ -120,7 +123,8 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
     seed, train_config = config["seed"], config["train"]
     labels, groups = splits.label.to_numpy(), splits.group.to_numpy()
     if config["use_holdout"]:
-        holdout, folds = splits.holdout.to_numpy(), splits.fold.to_numpy()
+        holdout = (splits.holdout | splits.shift_holdout).to_numpy()
+        folds = splits.fold.to_numpy()
     else:
         # final-submission mode: also learn from the most test-like graphs
         holdout = np.zeros(len(splits), dtype=bool)
@@ -154,20 +158,27 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
         print(f"fold {fold}: AUROC {fold_auroc[-1]:.4f}, "
               f"best epoch {int(history.val_auroc.idxmax())} of {len(history)}")
 
-    scored = ~holdout
+    scored, ids = ~holdout, splits.id.to_numpy()
+    held = pd.DataFrame({"id": ids[holdout], "holdout": splits.holdout.to_numpy()[holdout],
+                         "shift_holdout": splits.shift_holdout.to_numpy()[holdout],
+                         "prediction": holdout_pred})
+
+    def held_auroc(flag: str) -> float | None:
+        part = held[held[flag]]
+        return float(roc_auc_score(labels[part.id], part.prediction)) if len(part) else None
+
     metrics = {
         "fold_auroc": fold_auroc,
         "mean_auroc": float(np.mean(fold_auroc)),
         "std_auroc": float(np.std(fold_auroc)),
         "oof_auroc": float(roc_auc_score(labels[scored], oof[scored])),
-        "holdout_auroc": (float(roc_auc_score(labels[holdout], holdout_pred))
-                          if holdout_graphs else None),
+        "holdout_auroc": held_auroc("holdout"),
+        "shift_auroc": held_auroc("shift_holdout"),
     }
-    ids = splits.id.to_numpy()
     return {
         "metrics": metrics,
         "oof": pd.DataFrame({"id": ids[scored], "fold": folds[scored], "prediction": oof[scored]}),
-        "holdout": pd.DataFrame({"id": ids[holdout], "prediction": holdout_pred}),
+        "holdout": held,
         "test": pd.DataFrame({"id": np.arange(len(test)), "prediction": test_pred}),
         "history": pd.concat(histories, ignore_index=True),
     }

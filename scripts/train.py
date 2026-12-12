@@ -2,7 +2,7 @@
 Train one config with cross-validation and save the run.
 
 Writes `<out>/<config name>/`: `config.yaml`, `manifest.json` (git commit, versions, device),
-`metrics.json`, `oof.csv`, `holdout.csv` (if used), `test.csv` and `history.csv`.
+`metrics.json`, `oof.csv`, `holdout.csv` (both holdouts, if used), `test.csv` and `history.csv`.
 Needs the splits from `scripts/prepare_splits.py`.
 
 Usage: python scripts/train.py --config configs/baseline.yaml
@@ -59,7 +59,9 @@ def main(argv: list[str] | None = None) -> None:
 
     metrics = results["metrics"]
     print(f"CV AUROC {metrics['mean_auroc']:.4f} +- {metrics['std_auroc']:.4f} "
-          f"(oof {metrics['oof_auroc']:.4f}), holdout AUROC {metrics['holdout_auroc']}")
+          f"(oof {metrics['oof_auroc']:.4f})")
+    print(f"test-like holdout AUROC {metrics['holdout_auroc']}, "
+          f"edge-shift holdout AUROC {metrics['shift_auroc']}")
     print(f"saved to {run_dir}")
 
 
