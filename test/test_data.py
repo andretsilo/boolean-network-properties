@@ -65,9 +65,9 @@ def test_make_splits(data_dir: Path) -> None:
     """Graphs in either holdout get fold -1, the rest are folded; groups stay whole everywhere."""
     train, test = data.load_dataset(data_dir)
     splits, test_scores = data.make_splits(train, test, n_folds=3, holdout_fraction=0.2, seed=0,
-                                           n_shift_edges=5)
+                                           n_shift_edges=5, family_distance=5)
     assert list(splits.columns) == ["id", "label", "group", "fold", "test_likeness", "holdout",
-                                    "shift_score", "shift_holdout"]
+                                    "shift_score", "shift_holdout", "family", "family_fold"]
     assert len(test_scores) == len(test)
     in_holdout = splits.holdout | splits.shift_holdout
     assert (splits.fold[in_holdout] == -1).all()
@@ -76,6 +76,10 @@ def test_make_splits(data_dir: Path) -> None:
         assert 0.2 <= splits[flag].mean() < 0.3
         assert (splits.groupby("group")[flag].nunique() == 1).all()
     assert (splits.groupby("group").fold.nunique() == 1).all()
+    # families: duplicates are inside one family, families never straddle family folds
+    assert (splits.groupby("group").family.nunique() == 1).all()
+    assert (splits.groupby("family").family_fold.nunique() == 1).all()
+    assert sorted(splits.family_fold.unique()) == [0, 1, 2]
     # the edge-shift holdout takes the highest scores
     assert splits.shift_score[splits.shift_holdout].min() >= \
         splits.shift_score[~splits.shift_holdout].max()
@@ -103,3 +107,15 @@ def test_edge_types() -> None:
     types = data.edge_types(combos)
     assert types.dtype == torch.long
     assert sorted(types.tolist()) == list(range(8))
+
+
+def test_graph_families() -> None:
+    """Near-copies and chains of near-copies share a family; a distant graph is alone."""
+    base = [(i, i + 1) for i in range(10)]
+    a = graph_with_edges(base)
+    b = graph_with_edges(base + [(20, 21), (20, 22), (20, 23)])                 # 3 from a
+    c = graph_with_edges(base + [(20, 21), (20, 22), (20, 23), (30, 31), (30, 32), (30, 33)])
+    far = graph_with_edges([(40, j) for j in range(10)])                          # 20 from a
+    families = data.graph_families([a, b, c, far], max_distance=4)
+    assert families[0] == families[1] == families[2]  # a-b and b-c linked, a-c (6) via b
+    assert families[3] not in families[:3]

@@ -2,7 +2,7 @@
 Compute the validation splits once and store them for every run.
 
 Writes `<out>/splits.csv` (one row per train graph: group, fold, test-likeness, edge-shift score
-and the two holdout flags) and
+the two holdout flags, family and family fold) and
 `<out>/test_likeness.csv`. Takes about a minute on the full dataset.
 
 Usage: python scripts/prepare_splits.py [--data-dir data] [--out artifacts/splits]
@@ -21,12 +21,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--folds", type=int, default=5)
     parser.add_argument("--holdout-fraction", type=float, default=0.1)
     parser.add_argument("--shift-edges", type=int, default=20)
+    parser.add_argument("--family-distance", type=int, default=30)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
     train, test = data.load_dataset(args.data_dir)
     splits, test_scores = data.make_splits(train, test, args.folds, args.holdout_fraction,
-                                           args.seed, args.shift_edges)
+                                           args.seed, args.shift_edges, args.family_distance)
     fileio.write(splits, args.out / "splits.csv")
     fileio.write(test_scores, args.out / "test_likeness.csv")
 
@@ -40,6 +41,10 @@ def main(argv: list[str] | None = None) -> None:
     print(f"edge-shift score in its holdout: >= {splits.shift_score[splits.shift_holdout].min()}"
           f" (max outside {splits.shift_score[~splits.shift_holdout].max()})")
     print("graphs per fold:", splits.fold.value_counts().sort_index().to_dict())
+    sizes = splits.family.value_counts()
+    print(f"families (edge distance <= {args.family_distance}): {len(sizes)}, largest "
+          f"{sizes.iloc[0]} graphs, median {sizes.median():.0f}")
+    print("graphs per family fold:", splits.family_fold.value_counts().sort_index().to_dict())
     print(f"saved to {args.out}")
 
 

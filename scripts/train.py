@@ -58,8 +58,8 @@ def main(argv: list[str] | None = None) -> None:
         fileio.write(results["holdout"], run_dir / "holdout.csv")
 
     metrics = results["metrics"]
-    print(f"CV AUROC {metrics['mean_auroc']:.4f} +- {metrics['std_auroc']:.4f} "
-          f"(oof {metrics['oof_auroc']:.4f})")
+    print(f"{metrics['validation']} CV AUROC {metrics['mean_auroc']:.4f} "
+          f"+- {metrics['std_auroc']:.4f} (oof {metrics['oof_auroc']:.4f})")
     print(f"test-like holdout AUROC {metrics['holdout_auroc']}, "
           f"edge-shift holdout AUROC {metrics['shift_auroc']}")
     print(f"saved to {run_dir}")

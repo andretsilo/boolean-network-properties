@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch_geometric.data import Batch, Data
 from torch_geometric.nn import RGCNConv
+from torch_geometric.utils import scatter
 
 from bnp import data, fileio, models
 
@@ -108,3 +109,100 @@ def test_configs_build(config: Path, batch: Batch) -> None:
     """Every model config in `configs/` builds and runs on a batch."""
     model = models.build_model(fileio.read(config)["model"])
     assert model(batch).shape == (7,)
+
+
+def test_logic_aggregation() -> None:
+    """Necessary inputs combine by minimum (AND), sufficient by maximum (OR), others by sum."""
+    messages = torch.tensor([[1.0, 5.0], [3.0, 2.0], [4.0, 4.0], [0.5, 0.5], [2.0, 2.0]])
+    target = torch.tensor([0, 0, 1, 1, 1])
+    necessary = torch.tensor([True, True, False, False, False])
+    sufficient = torch.tensor([False, False, True, True, False])
+    layout = models.LogicConv.layout(target, necessary, sufficient, n_nodes=3)
+    and_part, or_part, sum_part = models.LogicConv.aggregate(messages, layout)
+    assert torch.equal(and_part[0], torch.tensor([1.0, 2.0]))   # element-wise min of node 0
+    assert torch.equal(or_part[1], torch.tensor([4.0, 4.0]))    # element-wise max of node 1
+    assert torch.equal(sum_part[1], torch.tensor([2.0, 2.0]))
+    assert not and_part[1:].any() and not or_part[0].any() and not sum_part[2].any()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_boolean_interface(batch: Batch, reverse: bool) -> None:
+    """One finite logit per graph (also without edges) and gradients reach every parameter."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=3, reverse=reverse)
+    logits = model(batch)
+    assert logits.shape == (7,) and torch.isfinite(logits).all()
+    logits.sum().backward()
+    assert all(p.grad is not None for p in model.parameters())
+
+
+def test_boolean_shares_weights_across_steps() -> None:
+    """More update steps reuse the same parameters."""
+    def count(steps: int) -> int:
+        return sum(p.numel() for p in models.BooleanGNN(hidden_dim=8, steps=steps).parameters())
+    assert count(2) == count(6)
+
+
+def test_boolean_reinjects_identity() -> None:
+    """After many steps on a graph without edges, node states still depend on node identity."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=6).eval()
+    graph = one_graph([(0, 0, 1, 0, 0)])
+    states = model.node_states(graph)
+    shuffled = graph.clone()
+    shuffled.node_id = torch.roll(graph.node_id, 1)
+    assert not torch.allclose(states[5], model.node_states(shuffled)[5])
+
+
+@pytest.mark.parametrize("reduce", ["min", "max"])
+def test_dense_reduce_matches_scatter(reduce: str) -> None:
+    """The padded min / max equals PyG scatter, including nodes without inputs."""
+    torch.manual_seed(0)
+    messages, target = torch.randn(20, 3), torch.randint(0, 6, (20,))
+    target[target == 4] = 5  # node 4 receives nothing
+    expected = scatter(messages, target, dim=0, dim_size=7, reduce=reduce)
+    layout = models.reduce_layout(target, 7)
+    assert torch.allclose(models.dense_reduce(messages, layout, 7, reduce), expected)
+
+
+def test_input_genes() -> None:
+    """Inputs have a self-loop and no other regulator."""
+    graph = one_graph([(0, 0, 1, 0, 0), (1, 1, 1, 0, 0), (2, 1, 1, 0, 0), (3, 4, 1, 0, 0)])
+    inputs = models.input_genes(graph.edge_index, graph.num_nodes)
+    assert inputs.dtype == torch.bool and inputs.shape == (data.N_NODES,)
+    assert inputs.nonzero().flatten().tolist() == [0]  # node 1 also has regulator 2
+
+
+def graphs_with_inputs() -> Batch:
+    """Two graphs with input genes 0 and 3 (self-loops); 0 regulates 1, node 5 is untouched."""
+    rows = [(0, 0, 1, 0, 0), (3, 3, 1, 0, 0), (0, 1, 1, 1, 0), (3, 1, -1, 0, 1), (1, 2, 1, 0, 0)]
+    graph = one_graph(rows).to_data_list()[0]
+    return Batch.from_data_list([graph, graph.clone()])
+
+
+def test_boolean_scenarios_interface() -> None:
+    """With scenarios: one finite logit per graph and gradients reach every parameter."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=3, scenarios=True, input_bits=2)
+    logits = model(graphs_with_inputs())
+    assert logits.shape == (2,) and torch.isfinite(logits).all()
+    logits.sum().backward()
+    assert all(p.grad is not None for p in model.parameters())
+
+
+def test_boolean_scenarios_only_move_inputs() -> None:
+    """Scenarios differ at the inputs and downstream, not at nodes the inputs never reach."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=3, scenarios=True, input_bits=2).eval()
+    states = model.node_states(graphs_with_inputs())
+    assert states.shape == (4, 2 * data.N_NODES, 8)
+    assert not torch.allclose(states[0, 0], states[1, 0])  # input 0 is OFF in 0, ON in 1
+    assert not torch.allclose(states[0, 2], states[1, 2])  # reached through node 1
+    assert torch.allclose(states[0, 5], states[3, 5])      # never reached
+
+
+def test_boolean_default_has_no_scenarios() -> None:
+    """Without scenarios the model keeps its original parameters."""
+    keys = set(models.BooleanGNN(hidden_dim=8).state_dict())
+    assert not any(key.startswith("switch") for key in keys)
+    assert models.BooleanGNN(hidden_dim=8).readout[0].in_features == 16

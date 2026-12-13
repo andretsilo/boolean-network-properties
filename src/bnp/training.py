@@ -97,20 +97,23 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
     Each fold model trains on the other folds minus an inner validation part (a share
     `val_fraction` of them, used only for early stopping). With `use_holdout`, graphs of both
     holdouts (test-like and edge-shift) are never trained on and every fold model predicts them;
-    otherwise folds are rebuilt over all graphs (final-submission mode). Test and holdout
-    predictions are averaged over fold models.
+    otherwise folds are rebuilt over all graphs (final-submission mode). With
+    `validation: family`, folds are the family folds instead: holdouts are ignored and each graph
+    is scored by a model that saw no graph of its family (early stopping included). Test and
+    holdout predictions are averaged over fold models.
 
     ### Inputs:
     - `train`, `test`: graphs from `data.load_dataset`
     - `splits`: table from `data.make_splits` (`id`, `label`, `group`, `fold`, `holdout`,
-      `shift_holdout`)
-    - `config`: run config with `seed`, `use_holdout`, `model` and `train` entries
+      `shift_holdout`, `family`, `family_fold`)
+    - `config`: run config with `seed`, `use_holdout`, `model` and `train` entries, and optional
+      `validation` ("random", the default, or "family")
     - `device`: training device
 
     ### Outputs:
     dict with:
     - `metrics`: `fold_auroc` (list), `mean_auroc`, `std_auroc`, `oof_auroc`, `holdout_auroc`
-      (test-like) and `shift_auroc` (edge-shift), both None without holdout
+      (test-like) and `shift_auroc` (edge-shift), both None without holdout, and `validation`
     - `oof`: DataFrame `id`, `fold`, `prediction` for every scored train graph
     - `holdout`: DataFrame `id`, `holdout`, `shift_holdout`, `prediction` for every graph of
       either holdout (empty without holdout)
@@ -122,7 +125,12 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
     """
     seed, train_config = config["seed"], config["train"]
     labels, groups = splits.label.to_numpy(), splits.group.to_numpy()
-    if config["use_holdout"]:
+    validation = config.get("validation", "random")
+    if validation == "family":
+        # whole families are scored by models that never saw them
+        holdout = np.zeros(len(splits), dtype=bool)
+        folds, groups = splits.family_fold.to_numpy(), splits.family.to_numpy()
+    elif config["use_holdout"]:
         holdout = (splits.holdout | splits.shift_holdout).to_numpy()
         folds = splits.fold.to_numpy()
     else:
@@ -174,6 +182,7 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
         "oof_auroc": float(roc_auc_score(labels[scored], oof[scored])),
         "holdout_auroc": held_auroc("holdout"),
         "shift_auroc": held_auroc("shift_holdout"),
+        "validation": validation,
     }
     return {
         "metrics": metrics,

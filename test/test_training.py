@@ -62,7 +62,7 @@ def test_run_cv(graphs: tuple, monkeypatch: pytest.MonkeyPatch, use_holdout: boo
     """Each scored graph gets one out-of-fold prediction from a model that never saw it."""
     train, test = graphs
     splits, _ = data.make_splits(train, test, n_folds=2, holdout_fraction=0.2, seed=0,
-                                 n_shift_edges=5)
+                                 n_shift_edges=5, family_distance=5)
     seen = []  # graphs each fold model trained or early-stopped on
     original_fit = training.fit_one
 
@@ -89,3 +89,32 @@ def test_run_cv(graphs: tuple, monkeypatch: pytest.MonkeyPatch, use_holdout: boo
     assert len(metrics["fold_auroc"]) == 2 and 0 <= metrics["oof_auroc"] <= 1
     assert (metrics["holdout_auroc"] is None) != use_holdout
     assert (metrics["shift_auroc"] is None) != use_holdout
+    assert metrics["validation"] == "random"
+
+
+def test_run_cv_family(graphs: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Family mode scores every graph with a model that never saw any graph of its family."""
+    train, test = graphs
+    splits, _ = data.make_splits(train, test, n_folds=2, holdout_fraction=0.2, seed=0,
+                                 n_shift_edges=5, family_distance=5)
+    splits["family"] = np.arange(len(train)) // 4  # coarser families than the synthetic ones
+    splits["family_fold"] = splits.family % 3
+    seen = []
+    original_fit = training.fit_one
+
+    def recording_fit(model, fit, val, *args):
+        seen.append({id(g) for g in fit + val})
+        return original_fit(model, fit, val, *args)
+
+    monkeypatch.setattr(training, "fit_one", recording_fit)
+    config = {**make_config(use_holdout=True), "validation": "family"}
+    results = training.run_cv(train, test, splits, config, CPU)
+
+    assert sorted(results["oof"].id) == list(range(len(train)))  # holdouts ignored
+    for fold, ids in results["oof"].groupby("fold").id:
+        families = splits.family[ids].unique()
+        family_graphs = {id(train[i]) for i in np.flatnonzero(splits.family.isin(families))}
+        assert not seen[fold] & family_graphs
+    metrics = results["metrics"]
+    assert metrics["validation"] == "family" and len(metrics["fold_auroc"]) == 3
+    assert metrics["holdout_auroc"] is None and metrics["shift_auroc"] is None

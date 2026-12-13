@@ -1,0 +1,22 @@
+# Boolean-logic GNN run under all 16 input settings, trained on all graphs: the Kaggle file.
+name: boolean_gnn_scenarios_full
+seed: 42
+device: cuda          # falls back to cpu when no GPU is found
+use_holdout: false    # final submission: train on all graphs
+validation: random
+model:
+  name: boolean_gnn
+  hidden_dim: 64
+  steps: 6            # update steps, like 6 synchronous Boolean updates
+  dropout: 0.1
+  reverse: false      # Boolean updates flow along edges
+  use_node_id: true
+  scenarios: true     # run once per ON/OFF setting of the 4 input genes
+  input_bits: 4
+train:
+  batch_size: 32
+  lr: 0.001
+  weight_decay: 0.0001
+  max_epochs: 600
+  patience: 20
+  val_fraction: 0.1   # share of the training families used only for early stopping

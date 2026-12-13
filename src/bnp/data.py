@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold, cross_val_predict
 from torch_geometric.data import Data
@@ -119,6 +121,27 @@ def edge_presence(graphs: list[Data]) -> np.ndarray:
     return presence
 
 
+def graph_families(graphs: list[Data], max_distance: int) -> np.ndarray:
+    """
+    Group graphs into families of near-copies, linked through chains of close graphs.
+
+    Two graphs are linked when their edge sets differ by at most `max_distance` edges (edge
+    features ignored); families are the connected groups of linked graphs.
+
+    ### Inputs:
+    - `graphs`: graphs over the same 53 nodes
+    - `max_distance`: largest number of differing edges that links two graphs, e.g. 30
+
+    ### Outputs:
+    - `families`: int array `[n_graphs]`
+    """
+    presence = edge_presence(graphs).astype(np.float32)
+    sizes = presence.sum(axis=1)
+    # |A xor B| = |A| + |B| - 2 |A and B|, for all pairs at once
+    distance = sizes[:, None] + sizes[None, :] - 2 * presence @ presence.T
+    return connected_components(csr_matrix(distance <= max_distance), directed=False)[1]
+
+
 def shifted_edges(train: list[Data], test: list[Data], k: int) -> np.ndarray:
     """
     The `k` edges whose share of test graphs exceeds their share of train graphs the most.
@@ -188,13 +211,16 @@ def select_holdout(scores: np.ndarray, groups: np.ndarray, fraction: float) -> n
 
 
 def make_splits(train: list[Data], test: list[Data], n_folds: int, holdout_fraction: float,
-                seed: int, n_shift_edges: int = 20) -> tuple[pd.DataFrame, pd.DataFrame]:
+                seed: int, n_shift_edges: int = 20,
+                family_distance: int = 30) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Build all validation splits once: duplicate groups, two holdouts and grouped folds.
+    Build all validation splits once: duplicate groups, two holdouts, grouped folds and families.
 
     The test-like holdout takes the train graphs a classifier finds most test-like. The
     edge-shift holdout takes the train graphs with the most "shifted" edges (common in test,
-    rare in train), imitating test graphs wired unlike the train set.
+    rare in train), imitating test graphs wired unlike the train set. Family folds keep whole
+    families of near-copies together (see `graph_families`), so a model is scored on networks
+    with no close relative in its training data, like the unfamiliar half of the test set.
 
     ### Inputs:
     - `train`: train graphs with labels (from `load_dataset`)
@@ -203,6 +229,7 @@ def make_splits(train: list[Data], test: list[Data], n_folds: int, holdout_fract
     - `holdout_fraction`: share of train graphs in each holdout, e.g. 0.1
     - `seed`: seed for test-likeness and folds
     - `n_shift_edges`: number of shifted edges behind the edge-shift score
+    - `family_distance`: largest edge difference linking two graphs into a family
 
     ### Outputs:
     - `splits`: one row per train graph (schema below)
@@ -218,6 +245,8 @@ def make_splits(train: list[Data], test: list[Data], n_folds: int, holdout_fract
     - `holdout`: True for the test-like holdout
     - `shift_score`: number of shifted edges in the graph
     - `shift_holdout`: True for the edge-shift holdout
+    - `family`: family of near-copies
+    - `family_fold`: 0 .. n_folds - 1 over families, for every train graph
     """
     labels = np.array([graph.y.item() for graph in train]).astype(int)
     groups = duplicate_groups(train)
@@ -231,4 +260,6 @@ def make_splits(train: list[Data], test: list[Data], n_folds: int, holdout_fract
     splits = pd.DataFrame({"id": np.arange(len(train)), "label": labels, "group": groups,
                            "fold": folds, "test_likeness": train_scores, "holdout": holdout,
                            "shift_score": shift_score, "shift_holdout": shift_holdout})
+    splits["family"] = graph_families(train, family_distance)
+    splits["family_fold"] = assign_folds(labels, splits.family.to_numpy(), n_folds, seed)
     return splits, pd.DataFrame({"id": np.arange(len(test)), "test_likeness": test_scores})

@@ -103,6 +103,82 @@ class TypedConv(nn.Module):
         return self.root(x) + summed
 
 
+def reduce_layout(target: torch.Tensor, n_nodes: int) -> tuple:
+    """
+    Where each edge goes in a padded `[n_nodes, max inputs]` table, computed once per batch.
+
+    ### Outputs:
+    - `order`: edges sorted by target node, `rows` / `slots`: their table cell, `n_slots`: width,
+      `has_input`: bool `[n_nodes]`
+    """
+    order = torch.argsort(target, stable=True)
+    counts = torch.bincount(target, minlength=n_nodes)
+    rows = target[order]
+    starts = torch.cumsum(counts, 0) - counts
+    slots = torch.arange(len(target), device=target.device) - starts[rows]
+    return order, rows, slots, max(int(counts.max()), 1) if len(target) else 1, counts > 0
+
+
+def dense_reduce(messages: torch.Tensor, layout: tuple, n_nodes: int, reduce: str) -> torch.Tensor:
+    """
+    Element-wise min or max of the messages arriving at each node, 0 for nodes without any.
+
+    Same result as `scatter(..., reduce=reduce)`, computed on a padded table (`reduce_layout`):
+    nodes have at most a few inputs, and this avoids the slow scatter min / max fallback used
+    without the optional `torch-scatter` package.
+    """
+    order, rows, slots, n_slots, has_input = layout
+    fill = float("inf") if reduce == "min" else float("-inf")
+    table = messages.new_full((n_nodes, n_slots, messages.size(-1)), fill)
+    table[rows, slots] = messages[order]
+    reduced = table.amin(1) if reduce == "min" else table.amax(1)
+    return torch.where(has_input[:, None], reduced, torch.zeros_like(reduced))
+
+
+class LogicConv(nn.Module):
+    """
+    One Boolean-style update round with one message transform per edge type.
+
+    Messages are combined like the rules the edge features summarise: necessary inputs by
+    element-wise minimum (soft AND: all must be high), sufficient inputs by maximum (soft OR: one
+    high input is enough), other inputs by sum. An edge with both flags joins both. The three
+    parts and the node's own state get their own linear maps and are added.
+    """
+
+    def __init__(self, hidden_dim: int, n_relations: int) -> None:
+        super().__init__()
+        self.relation = nn.Linear(hidden_dim, n_relations * hidden_dim, bias=False)
+        self.root = nn.Linear(hidden_dim, hidden_dim)
+        self.parts = nn.ModuleList(nn.Linear(hidden_dim, hidden_dim, bias=False) for _ in range(3))
+        self.n_relations = n_relations
+
+    @staticmethod
+    def layout(target: torch.Tensor, necessary: torch.Tensor, sufficient: torch.Tensor,
+               n_nodes: int) -> dict:
+        """Edge selections and padded layouts of the three parts; reused across update steps."""
+        groups = {"and": necessary, "or": sufficient, "sum": ~(necessary | sufficient)}
+        edges = {name: torch.nonzero(mask).squeeze(-1) for name, mask in groups.items()}
+        return {"edges": edges, "target": {k: target[v] for k, v in edges.items()},
+                "and": reduce_layout(target[edges["and"]], n_nodes),
+                "or": reduce_layout(target[edges["or"]], n_nodes), "n_nodes": n_nodes}
+
+    @staticmethod
+    def aggregate(messages: torch.Tensor, layout: dict) -> tuple[torch.Tensor, ...]:
+        """AND, OR and sum parts `[n_nodes, dim]`; a node without inputs of a kind gets 0."""
+        edges, n_nodes = layout["edges"], layout["n_nodes"]
+        return (dense_reduce(messages[edges["and"]], layout["and"], n_nodes, "min"),
+                dense_reduce(messages[edges["or"]], layout["or"], n_nodes, "max"),
+                scatter(messages[edges["sum"]], layout["target"]["sum"], dim=0, dim_size=n_nodes,
+                        reduce="sum"))
+
+    def forward(self, x: torch.Tensor, edge_index: torch.Tensor, types: torch.Tensor,
+                layout: dict) -> torch.Tensor:
+        """Update `[n_nodes, hidden_dim]` from node states, typed edges and their `layout`."""
+        per_relation = self.relation(x).view(x.size(0), self.n_relations, -1)
+        parts = self.aggregate(per_relation[edge_index[0], types], layout)
+        return self.root(x) + sum(linear(part) for linear, part in zip(self.parts, parts))
+
+
 class RelationalGNN(nn.Module):
     """
     GNN built around edge semantics: one message transform per edge type, summed inputs.
@@ -154,7 +230,114 @@ class RelationalGNN(nn.Module):
         return self.readout(torch.cat(pooled, dim=-1)).squeeze(-1)
 
 
-MODELS = {"baseline_edge_gnn": BaselineEdgeGNN, "relational_gnn": RelationalGNN}
+def input_genes(edge_index: torch.Tensor, n_nodes: int) -> torch.Tensor:
+    """Bool mask `[n_nodes]` of input genes: a self-loop and no other incoming edge."""
+    source, target = edge_index
+    loop = source == target
+    has_loop = torch.zeros(n_nodes, dtype=torch.bool, device=edge_index.device)
+    has_loop[target[loop]] = True
+    regulated = torch.zeros_like(has_loop)
+    regulated[target[~loop]] = True
+    return has_loop & ~regulated
+
+
+class BooleanGNN(nn.Module):
+    """
+    Recurrent GNN that updates node states like a Boolean network: one shared step, T times.
+
+    Each step applies the same `LogicConv` (typed messages, necessary inputs AND-like, sufficient
+    OR-like) and re-injects the node identity, as T synchronous updates of the network:
+    `x_{t+1} = LayerNorm(x_t + dropout(relu(conv(x_t) + e)))`, starting from `x_0 = e`, the
+    node identity embedding. Sharing the step across iterations and re-injecting the input help
+    recurrent networks generalise to unseen structures (Bansal et al. 2022). With `reverse`,
+    reversed edges add 8 more transforms and are summed (they carry no AND / OR meaning).
+    Readout as `RelationalGNN`.
+
+    With `scenarios`, the network is run once per ON/OFF setting of its input genes (see
+    `input_genes`): input `j` of a graph (by node id) is ON in scenario `s` when bit
+    `j % input_bits` of `s` is set, and a learned ON or OFF vector is added to its re-injected
+    identity at every step, so it is held at that value. Graph summaries are then combined over
+    the `2 ** input_bits` scenarios with mean and max.
+
+    ### Inputs:
+    - `hidden_dim`: size of node states
+    - `steps`: number of update steps T (parameters do not depend on it)
+    - `dropout`: dropout on step updates and in the readout
+    - `reverse`: also pass messages from targets to sources
+    - `use_node_id`: learned vector per node identity (else one shared vector)
+    - `scenarios`: run once per input setting
+    - `input_bits`: number of input switches set per scenario (4 inputs in every graph)
+    """
+    # one attribute per option keeps the forward pass readable
+    # pylint: disable=too-many-instance-attributes,too-many-arguments,too-many-positional-arguments
+
+    def __init__(self, hidden_dim: int = 64, steps: int = 6, dropout: float = 0.1,
+                 reverse: bool = False, use_node_id: bool = True, scenarios: bool = False,
+                 input_bits: int = 4) -> None:
+        super().__init__()
+        n_relations = 2 * N_EDGE_TYPES if reverse else N_EDGE_TYPES
+        self.node_emb = nn.Embedding(N_NODES if use_node_id else 1, hidden_dim)
+        self.conv = LogicConv(hidden_dim, n_relations)
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.switch = nn.Embedding(2, hidden_dim) if scenarios else None  # OFF, ON
+        pools = 4 if scenarios else 2
+        self.readout = nn.Sequential(nn.Linear(pools * hidden_dim, hidden_dim), nn.ReLU(),
+                                     nn.Dropout(dropout), nn.Linear(hidden_dim, 1))
+        self.steps, self.dropout, self.reverse = steps, dropout, reverse
+        self.n_scenarios = 2 ** input_bits if scenarios else 1
+        self.input_bits = input_bits
+
+    def scenario_identity(self, identity: torch.Tensor, batch: Batch) -> torch.Tensor:
+        """Identity per scenario `[n_scenarios, n_nodes, hidden_dim]`, inputs set ON or OFF."""
+        inputs = input_genes(batch.edge_index, identity.size(0))
+        count = torch.cumsum(inputs.long(), dim=0)
+        before = torch.cat([count.new_zeros(1), count])[batch.ptr[:-1]]
+        bit = (count - 1 - before[batch.batch]) % self.input_bits  # input rank within its graph
+        scenario = torch.arange(self.n_scenarios, device=identity.device)
+        on = (scenario[:, None] >> bit[None, :]) & 1
+        return identity + inputs[None, :, None] * self.switch(on)
+
+    def node_states(self, batch: Batch) -> torch.Tensor:
+        """Node states `[n_nodes, hidden_dim]` after `steps` updates (`[n_scenarios, ...]`)."""
+        use_node_id = self.node_emb.num_embeddings == N_NODES
+        ids = batch.node_id if use_node_id else torch.zeros_like(batch.node_id)
+        identity = self.node_emb(ids)
+        edge_index, types = batch.edge_index, edge_types(batch.edge_attr)
+        necessary, sufficient = batch.edge_attr[:, 1] > 0, batch.edge_attr[:, 2] > 0
+        if self.reverse:
+            no_flag = torch.zeros_like(necessary)
+            edge_index = torch.cat([edge_index, edge_index.flip(0)], dim=1)
+            types = torch.cat([types, types + N_EDGE_TYPES])
+            necessary, sufficient = (torch.cat([necessary, no_flag]),
+                                     torch.cat([sufficient, no_flag]))
+        n_nodes = ids.size(0)
+        if self.switch is not None:
+            # scenarios as copies of the batch graph, node offset s * n_nodes
+            identity = self.scenario_identity(identity, batch).reshape(-1, identity.size(1))
+            offset = torch.arange(self.n_scenarios, device=ids.device) * n_nodes
+            edge_index = (edge_index[:, None, :] + offset[None, :, None]).reshape(2, -1)
+            types, necessary, sufficient = (t.repeat(self.n_scenarios)
+                                            for t in (types, necessary, sufficient))
+        layout = LogicConv.layout(edge_index[1], necessary, sufficient, identity.size(0))
+        x = identity
+        for _ in range(self.steps):
+            update = F.relu(self.conv(x, edge_index, types, layout) + identity)
+            x = self.norm(x + F.dropout(update, p=self.dropout, training=self.training))
+        return x if self.switch is None else x.reshape(self.n_scenarios, n_nodes, -1)
+
+    def forward(self, batch: Batch) -> torch.Tensor:
+        """One logit per graph, shape `[n_graphs]`."""
+        x = self.node_states(batch)
+        dim = 0 if self.switch is None else 1
+        pooled = torch.cat([scatter(x, batch.batch, dim=dim, dim_size=batch.num_graphs,
+                                    reduce=reduce) for reduce in ("mean", "sum")], dim=-1)
+        if self.switch is not None:  # combine scenarios: typical and best case
+            pooled = torch.cat([pooled.mean(dim=0), pooled.max(dim=0).values], dim=-1)
+        return self.readout(pooled).squeeze(-1)
+
+
+MODELS = {"baseline_edge_gnn": BaselineEdgeGNN, "relational_gnn": RelationalGNN,
+          "boolean_gnn": BooleanGNN}
 
 
 def build_model(config: dict) -> nn.Module:

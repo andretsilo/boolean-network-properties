@@ -27,7 +27,7 @@ def test_pipeline(data_dir: Path, tmp_path: Path) -> None:
     config_path = fileio.write(config, tmp_path / "tiny.yaml")
 
     run_script("prepare_splits.py", "--data-dir", data_dir, "--out", splits_dir, "--folds", 2,
-               "--holdout-fraction", 0.2)
+               "--holdout-fraction", 0.2, "--family-distance", 5)
     run_script("train.py", "--config", config_path, "--data-dir", data_dir,
                "--splits", splits_dir / "splits.csv", "--out", runs_dir)
     run_script("make_submission.py", "--run", runs_dir / "tiny", "--out", subs_dir)
@@ -42,3 +42,17 @@ def test_pipeline(data_dir: Path, tmp_path: Path) -> None:
     pd.testing.assert_series_equal(result.id, sample.id)
     assert result.Label.between(0, 1).all()
     assert (subs_dir / "tiny" / "config.yaml").exists()
+
+
+def test_blend(tmp_path: Path) -> None:
+    """Blending two submissions writes a valid file covering every test id, in order."""
+    for name, labels in (("a", [0.1, 0.9, 0.5, 0.2]), ("b", [0.2, 0.8, 0.1, 0.3])):
+        fileio.write(pd.DataFrame({"id": range(4), "Label": labels}),
+                     tmp_path / "subs" / name / "submission.csv")
+    fileio.write(pd.DataFrame({"id": range(4), "test_likeness": [0.1, 0.2, 0.9, 0.8]}),
+                 tmp_path / "likeness.csv")
+    run_script("blend.py", "--inputs", "a", "b", "--name", "ab", "--per-domain",
+               "--subs", tmp_path / "subs", "--likeness", tmp_path / "likeness.csv")
+    result = fileio.read(tmp_path / "subs" / "ab" / "submission.csv")
+    assert list(result.columns) == ["id", "Label"] and result.id.tolist() == [0, 1, 2, 3]
+    assert result.Label.between(0, 1).all() and result.Label[1] == result.Label.max()
