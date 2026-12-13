@@ -4,6 +4,9 @@ Classical models on fixed graph representations.
 `linear_probe` measures how much signal a representation (see `features`) carries that
 generalises, with the same validation parts as GNN runs: CV, test-like and edge-shift holdouts.
 It guides model design; it is not a submitted model.
+
+`rule_model_cv` is the same kind of model used as a submitted model: cross-validated like a GNN run
+(out-of-fold and test predictions), to be blended with GNNs.
 """
 import numpy as np
 import pandas as pd
@@ -44,3 +47,39 @@ def linear_probe(features: np.ndarray, splits: pd.DataFrame, c: float = 0.05) ->
         held = splits[flag].to_numpy()
         scores[name] = roc_auc_score(labels[held], predictions[held])
     return {name: float(value) for name, value in scores.items()}
+
+
+def rule_model_cv(train_x: np.ndarray, test_x: np.ndarray, labels: np.ndarray,
+                  folds: np.ndarray, c: float = 0.1) -> dict:
+    """
+    Cross-validate a regularised logistic regression on fixed graph features.
+
+    Each train graph is scored by a model fit on the other folds; test predictions come from one
+    model fit on all train graphs. Outputs have the same format as `training.run_cv`, so runs can
+    be turned into submissions and blended the same way.
+
+    ### Inputs:
+    - `train_x`, `test_x`: features `[n_train, n_features]`, `[n_test, n_features]`
+    - `labels`: 0/1 `[n_train]`
+    - `folds`: fold of each train graph, 0 to k-1 (e.g. family folds)
+    - `c`: inverse regularisation strength
+
+    ### Outputs:
+    dict with `metrics` (`fold_auroc`, `mean_auroc`, `std_auroc`, `oof_auroc`), `oof` (DataFrame
+    `id`, `fold`, `prediction`) and `test` (DataFrame `id`, `prediction`)
+    """
+    def model():
+        return make_pipeline(StandardScaler(), LogisticRegression(C=c, max_iter=3000))
+
+    oof, fold_auroc = np.zeros(len(labels)), []
+    for fold in range(folds.max() + 1):
+        fit, score = folds != fold, folds == fold
+        oof[score] = model().fit(train_x[fit], labels[fit]).predict_proba(train_x[score])[:, 1]
+        fold_auroc.append(float(roc_auc_score(labels[score], oof[score])))
+    test_pred = model().fit(train_x, labels).predict_proba(test_x)[:, 1]
+    metrics = {"fold_auroc": fold_auroc, "mean_auroc": float(np.mean(fold_auroc)),
+               "std_auroc": float(np.std(fold_auroc)),
+               "oof_auroc": float(roc_auc_score(labels, oof))}
+    return {"metrics": metrics,
+            "oof": pd.DataFrame({"id": np.arange(len(labels)), "fold": folds, "prediction": oof}),
+            "test": pd.DataFrame({"id": np.arange(len(test_x)), "prediction": test_pred})}

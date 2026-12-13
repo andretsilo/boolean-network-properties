@@ -119,3 +119,13 @@ def type_degrees(graphs: list[Data]) -> np.ndarray:
         np.add.at(degrees[row, 0], (types, target), 1)
         np.add.at(degrees[row, 1], (types, source), 1)
     return degrees.reshape(len(graphs), -1)
+
+
+def rule_counts(graphs: list[Data]) -> np.ndarray:
+    """
+    Each gene's rule without its regulators' names: incoming edges counted by edge type.
+
+    ### Outputs:
+    - `float32 [n_graphs, 8 * 53]`, indexed `type * 53 + gene`
+    """
+    return type_degrees(graphs)[:, :8 * N_NODES]

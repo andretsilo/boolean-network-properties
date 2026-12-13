@@ -1,0 +1,20 @@
+# Self-supervised pretraining of the Boolean-logic GNN on all 10,000 graphs (experiment 07).
+# Hides 15% of edge types per batch and predicts them; labels are never used.
+name: pretrain_boolean
+seed: 42
+device: cuda          # falls back to cpu when no GPU is found
+model:                # must match the fine-tuning config's model entry
+  name: boolean_gnn
+  hidden_dim: 64
+  steps: 6
+  dropout: 0.1
+  reverse: false
+  use_node_id: true
+  mask_slot: true     # extra relation for hidden edges
+pretrain:
+  batch_size: 32
+  lr: 0.001
+  weight_decay: 0.0001
+  epochs: 50
+  mask_rate: 0.15
+  val_fraction: 0.05  # graphs kept out only to report hidden-edge accuracy

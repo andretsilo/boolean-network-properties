@@ -88,7 +88,9 @@ def test_relational_reverse_messages(reverse: bool) -> None:
     assert heard_from_target == reverse
 
 
-CONFIGS = sorted((Path(__file__).parents[1] / "configs").glob("*.yaml"))
+# GNN configs only: `rule_counts` is a logistic regression (tested in test_pipeline.py)
+CONFIGS = [path for path in sorted((Path(__file__).parents[1] / "configs").glob("*.yaml"))
+           if "model" in fileio.read(path) and fileio.read(path)["model"]["name"] != "rule_counts"]
 
 
 def test_typed_conv_matches_rgcn() -> None:
@@ -206,3 +208,53 @@ def test_boolean_default_has_no_scenarios() -> None:
     keys = set(models.BooleanGNN(hidden_dim=8).state_dict())
     assert not any(key.startswith("switch") for key in keys)
     assert models.BooleanGNN(hidden_dim=8).readout[0].in_features == 16
+
+
+def test_boolean_mask_slot_default_unchanged() -> None:
+    """Without the slot the relation transform keeps 8 relations."""
+    assert models.BooleanGNN(hidden_dim=8).conv.n_relations == 8
+    assert models.BooleanGNN(hidden_dim=8, mask_slot=True).conv.n_relations == 9
+    assert models.BooleanGNN(hidden_dim=8, reverse=True, mask_slot=True).conv.n_relations == 17
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_boolean_hidden_edge_loses_type(reverse: bool) -> None:
+    """A hidden edge's features do not affect node states; a visible one's do."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=3, reverse=reverse, mask_slot=True).eval()
+
+    def states(sign: float, hide: bool) -> torch.Tensor:
+        graph = one_graph([(0, 1, sign, 1, 0), (2, 1, 1, 0, 1)])
+        graph.edge_mask = torch.tensor([hide, False])
+        return model.node_states(graph)
+    assert torch.allclose(states(1, hide=True), states(-1, hide=True))
+    assert not torch.allclose(states(1, hide=False), states(-1, hide=False))
+
+
+def test_gene_readout_default_unchanged() -> None:
+    """Without the option there are no gene weights and the readout input stays 2 * hidden."""
+    model = models.BooleanGNN(hidden_dim=8)
+    assert not any(key.startswith("gene_weight") for key in model.state_dict())
+    assert models.BooleanGNN(hidden_dim=8, gene_readout=True).readout[0].in_features == 24
+
+
+def test_gene_importance_is_distribution(batch: Batch) -> None:
+    """Gene weights are 53 non-negative numbers summing to 1, and they are learned."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=2, gene_readout=True)
+    weights = model.gene_importance()
+    assert weights.shape == (data.N_NODES,) and (weights >= 0).all()
+    assert torch.isclose(weights.sum(), torch.tensor(1.0))
+    model(batch).sum().backward()
+    assert model.gene_weight.weight.grad is not None
+
+
+def test_gene_readout_follows_weights() -> None:
+    """When one gene's weight dominates, the weighted summary is that gene's state."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=2, gene_readout=True).eval()
+    with torch.no_grad():
+        model.gene_weight.weight[13] = 100.0
+    graph = one_graph([(0, 13, 1, 1, 0), (2, 5, 1, 0, 1)])
+    states = model.node_states(graph)
+    assert torch.allclose(model.weighted_genes(states, graph)[0], states[13], atol=1e-4)

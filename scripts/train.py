@@ -3,7 +3,9 @@ Train one config with cross-validation and save the run.
 
 Writes `<out>/<config name>/`: `config.yaml`, `manifest.json` (git commit, versions, device),
 `metrics.json`, `oof.csv`, `holdout.csv` (both holdouts, if used), `test.csv` and `history.csv`.
-Needs the splits from `scripts/prepare_splits.py`.
+Needs the splits from `scripts/prepare_splits.py`. With an `init` key, every fold model starts
+from those pretrained weights (`scripts/pretrain.py`). A model named `rule_counts` is not a GNN:
+a logistic regression on each gene's rule (`features.rule_counts`), scored with family folds.
 
 Usage: python scripts/train.py --config configs/baseline.yaml
 """
@@ -17,7 +19,7 @@ import sklearn
 import torch
 import torch_geometric
 
-from bnp import data, fileio, training
+from bnp import baselines, data, features, fileio, training
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -28,6 +30,15 @@ def git_state() -> dict:
         return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True,
                               check=False).stdout.strip()
     return {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain"))}
+
+
+def train_rules(train: list, test: list, splits, config: dict) -> dict:
+    """Rule-count logistic regression, each graph scored by a model that never saw its family."""
+    results = baselines.rule_model_cv(features.rule_counts(train), features.rule_counts(test),
+                                      splits.label.to_numpy(), splits.family_fold.to_numpy(),
+                                      config["model"]["c"])
+    results["metrics"].update(holdout_auroc=None, shift_auroc=None, validation="family")
+    return results
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -43,7 +54,12 @@ def main(argv: list[str] | None = None) -> None:
     device = training.resolve_device(config["device"])
     print(f"run {config['name']} on {device}")
     train, test = data.load_dataset(args.data_dir)
-    results = training.run_cv(train, test, fileio.read(args.splits), config, device)
+    splits = fileio.read(args.splits)
+    if config["model"]["name"] == "rule_counts":
+        results = train_rules(train, test, splits, config)
+    else:
+        init_state = fileio.read(config["init"]) if "init" in config else None  # pretrained
+        results = training.run_cv(train, test, splits, config, device, init_state)
 
     run_dir = args.out / config["name"]
     fileio.write(config, run_dir / "config.yaml")
@@ -53,8 +69,9 @@ def main(argv: list[str] | None = None) -> None:
                   "sklearn": sklearn.__version__}, run_dir / "manifest.json")
     fileio.write(results["metrics"], run_dir / "metrics.json")
     for name in ("oof", "test", "history"):
-        fileio.write(results[name], run_dir / f"{name}.csv")
-    if len(results["holdout"]):
+        if name in results:
+            fileio.write(results[name], run_dir / f"{name}.csv")
+    if len(results.get("holdout", [])):
         fileio.write(results["holdout"], run_dir / "holdout.csv")
 
     metrics = results["metrics"]

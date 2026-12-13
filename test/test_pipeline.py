@@ -56,3 +56,44 @@ def test_blend(tmp_path: Path) -> None:
     result = fileio.read(tmp_path / "subs" / "ab" / "submission.csv")
     assert list(result.columns) == ["id", "Label"] and result.id.tolist() == [0, 1, 2, 3]
     assert result.Label.between(0, 1).all() and result.Label[1] == result.Label.max()
+
+
+def test_pretrain_then_finetune(data_dir: Path, tmp_path: Path) -> None:
+    """Pretraining writes weights that a training run can start from."""
+    model = {"name": "boolean_gnn", "hidden_dim": 8, "steps": 2, "mask_slot": True}
+    pre_config = {"name": "pre", "seed": 0, "device": "cpu", "model": model,
+                  "pretrain": {"batch_size": 16, "lr": 0.01, "weight_decay": 0.0, "epochs": 2,
+                               "mask_rate": 0.2, "val_fraction": 0.2}}
+    run_script("pretrain.py", "--config", fileio.write(pre_config, tmp_path / "pre.yaml"),
+               "--data-dir", data_dir, "--out", tmp_path / "pretrained")
+    assert {p.name for p in (tmp_path / "pretrained" / "pre").iterdir()} == {
+        "weights.pt", "config.yaml", "history.csv"}
+
+    config = {"name": "tuned", "seed": 0, "device": "cpu", "use_holdout": False,
+              "init": str(tmp_path / "pretrained" / "pre" / "weights.pt"), "model": model,
+              "train": {"batch_size": 16, "lr": 0.01, "weight_decay": 0.0, "max_epochs": 2,
+                        "patience": 2, "val_fraction": 0.25}}
+    run_script("prepare_splits.py", "--data-dir", data_dir, "--out", tmp_path / "splits",
+               "--folds", 2, "--holdout-fraction", 0.2, "--family-distance", 5)
+    run_script("train.py", "--config", fileio.write(config, tmp_path / "tuned.yaml"),
+               "--data-dir", data_dir, "--splits", tmp_path / "splits" / "splits.csv",
+               "--out", tmp_path / "runs")
+    assert fileio.read(tmp_path / "runs" / "tuned" / "test.csv").prediction.between(0, 1).all()
+
+
+def test_rule_model_run(data_dir: Path, tmp_path: Path) -> None:
+    """A `rule_counts` config trains through train.py and gives a valid submission."""
+    config = {"name": "rules", "seed": 0, "device": "cpu", "validation": "family",
+              "model": {"name": "rule_counts", "c": 0.1}}
+    run_script("prepare_splits.py", "--data-dir", data_dir, "--out", tmp_path / "splits",
+               "--folds", 2, "--holdout-fraction", 0.2, "--family-distance", 5)
+    run_script("train.py", "--config", fileio.write(config, tmp_path / "rules.yaml"),
+               "--data-dir", data_dir, "--splits", tmp_path / "splits" / "splits.csv",
+               "--out", tmp_path / "runs")
+    run_script("make_submission.py", "--run", tmp_path / "runs" / "rules",
+               "--out", tmp_path / "subs")
+    assert {p.name for p in (tmp_path / "runs" / "rules").iterdir()} == {
+        "config.yaml", "manifest.json", "metrics.json", "oof.csv", "test.csv"}
+    result = fileio.read(tmp_path / "subs" / "rules" / "submission.csv")
+    assert result.Label.between(0, 1).all()
+    assert len(result) == len(fileio.read(data_dir / "sample_submission.csv"))

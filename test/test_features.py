@@ -67,3 +67,12 @@ def test_type_degrees() -> None:
     assert degrees.shape == (1, 2 * 8 * N_NODES)
     incoming, outgoing = degrees[0, :8 * N_NODES], degrees[0, 8 * N_NODES:]
     assert incoming.sum() == outgoing.sum() == 3
+
+
+def test_rule_counts() -> None:
+    """Each gene's rule: incoming edges counted by type, regulator names dropped."""
+    counts = features.rule_counts([graph([(0, 5, 1, 1, 0), (2, 5, 1, 1, 0), (5, 0, -1, 0, 1)])])
+    assert counts.shape == (1, 8 * N_NODES)
+    per_type = counts.reshape(8, N_NODES)  # type * 53 + gene
+    assert per_type[:, 5].sum() == 2 and per_type[:, 5].max() == 2  # two inputs of one type
+    assert per_type[:, 0].sum() == 1 and counts.sum() == 3

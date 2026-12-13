@@ -1,0 +1,10 @@
+# Logistic regression on each gene's rule (incoming edges counted by type), without the wiring.
+# Family CV 0.82 in notebooks/06_what_decides_psi.ipynb; made to be rank-blended with
+# boolean_gnn_full. Test predictions come from one model fit on all 8000 graphs.
+name: rule_model_full
+seed: 42
+device: cpu
+validation: family
+model:
+  name: rule_counts
+  c: 0.1              # inverse regularisation strength, as in notebook 06

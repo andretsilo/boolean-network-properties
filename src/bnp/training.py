@@ -43,6 +43,12 @@ def predict(model: nn.Module, graphs: list[Data], device: torch.device,
     return torch.sigmoid(torch.cat(logits)).numpy()
 
 
+def start_from(model: nn.Module, state: dict) -> None:
+    """Copy pretrained weights into `model`, except its classifier head (`readout`)."""
+    model.load_state_dict({k: v for k, v in state.items() if not k.startswith("readout")},
+                          strict=False)
+
+
 def fit_one(model: nn.Module, train: list[Data], val: list[Data], config: dict,
             device: torch.device, seed: int) -> pd.DataFrame:
     """
@@ -90,7 +96,7 @@ def fit_one(model: nn.Module, train: list[Data], val: list[Data], config: dict,
 
 
 def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: dict,
-           device: torch.device) -> dict:
+           device: torch.device, init_state: dict | None = None) -> dict:
     """
     Cross-validate one config: one model per fold, scored on the fold it never saw.
 
@@ -109,6 +115,7 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
     - `config`: run config with `seed`, `use_holdout`, `model` and `train` entries, and optional
       `validation` ("random", the default, or "family")
     - `device`: training device
+    - `init_state`: pretrained weights every fold model starts from (see `start_from`)
 
     ### Outputs:
     dict with:
@@ -153,6 +160,8 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
                                   round(1 / train_config["val_fraction"]), seed + fold)
         seed_everything(seed + fold)
         model = models.build_model(config["model"])
+        if init_state is not None:
+            start_from(model, init_state)
         history = fit_one(model, [train[i] for i in train_idx[inner != 0]],
                           [train[i] for i in train_idx[inner == 0]], train_config, device,
                           seed + fold)

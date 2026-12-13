@@ -233,3 +233,4 @@ artifacts/
 tmp/
 .claude/
 docs/
+*.tex

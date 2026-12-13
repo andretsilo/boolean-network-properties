@@ -118,3 +118,16 @@ def test_run_cv_family(graphs: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
     metrics = results["metrics"]
     assert metrics["validation"] == "family" and len(metrics["fold_auroc"]) == 3
     assert metrics["holdout_auroc"] is None and metrics["shift_auroc"] is None
+
+
+def test_start_from_keeps_fresh_readout() -> None:
+    """Pretrained weights are copied into every part except the classifier head."""
+    torch.manual_seed(0)
+    pretrained = models.BooleanGNN(hidden_dim=8, mask_slot=True)
+    torch.manual_seed(1)
+    model = models.BooleanGNN(hidden_dim=8, mask_slot=True)
+    fresh_readout = model.readout[0].weight.clone()
+    training.start_from(model, pretrained.state_dict())
+    assert torch.equal(model.conv.relation.weight, pretrained.conv.relation.weight)
+    assert torch.equal(model.node_emb.weight, pretrained.node_emb.weight)
+    assert torch.equal(model.readout[0].weight, fresh_readout)

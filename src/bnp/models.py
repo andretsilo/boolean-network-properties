@@ -267,20 +267,29 @@ class BooleanGNN(nn.Module):
     - `use_node_id`: learned vector per node identity (else one shared vector)
     - `scenarios`: run once per input setting
     - `input_bits`: number of input switches set per scenario (4 inputs in every graph)
+    - `mask_slot`: one extra relation for hidden edges (`batch.edge_mask`, used in pretraining):
+      a hidden edge uses it and joins neither the AND nor the OR part
+    - `gene_readout`: one learned weight per gene (softmax over genes); the weighted sum of gene
+      states joins the graph summary (see `gene_importance`)
     """
     # one attribute per option keeps the forward pass readable
     # pylint: disable=too-many-instance-attributes,too-many-arguments,too-many-positional-arguments
 
     def __init__(self, hidden_dim: int = 64, steps: int = 6, dropout: float = 0.1,
                  reverse: bool = False, use_node_id: bool = True, scenarios: bool = False,
-                 input_bits: int = 4) -> None:
+                 input_bits: int = 4, mask_slot: bool = False,
+                 gene_readout: bool = False) -> None:
         super().__init__()
-        n_relations = 2 * N_EDGE_TYPES if reverse else N_EDGE_TYPES
+        n_relations = (2 * N_EDGE_TYPES if reverse else N_EDGE_TYPES) + int(mask_slot)
+        self.hidden_type = n_relations - 1 if mask_slot else None
         self.node_emb = nn.Embedding(N_NODES if use_node_id else 1, hidden_dim)
         self.conv = LogicConv(hidden_dim, n_relations)
         self.norm = nn.LayerNorm(hidden_dim)
         self.switch = nn.Embedding(2, hidden_dim) if scenarios else None  # OFF, ON
-        pools = 4 if scenarios else 2
+        # zero init: equal weights, so training starts from a plain mean
+        self.gene_weight = nn.Embedding(N_NODES, 1, _weight=torch.zeros(N_NODES, 1)) \
+            if gene_readout else None
+        pools = (3 if gene_readout else 2) * (2 if scenarios else 1)
         self.readout = nn.Sequential(nn.Linear(pools * hidden_dim, hidden_dim), nn.ReLU(),
                                      nn.Dropout(dropout), nn.Linear(hidden_dim, 1))
         self.steps, self.dropout, self.reverse = steps, dropout, reverse
@@ -304,12 +313,18 @@ class BooleanGNN(nn.Module):
         identity = self.node_emb(ids)
         edge_index, types = batch.edge_index, edge_types(batch.edge_attr)
         necessary, sufficient = batch.edge_attr[:, 1] > 0, batch.edge_attr[:, 2] > 0
+        hidden = getattr(batch, "edge_mask", None)
+        if hidden is not None:  # pretraining: hidden edges keep only their direction
+            necessary, sufficient = necessary & ~hidden, sufficient & ~hidden
         if self.reverse:
             no_flag = torch.zeros_like(necessary)
             edge_index = torch.cat([edge_index, edge_index.flip(0)], dim=1)
             types = torch.cat([types, types + N_EDGE_TYPES])
+            hidden = None if hidden is None else hidden.repeat(2)
             necessary, sufficient = (torch.cat([necessary, no_flag]),
                                      torch.cat([sufficient, no_flag]))
+        if hidden is not None:
+            types = types.masked_fill(hidden, self.hidden_type)
         n_nodes = ids.size(0)
         if self.switch is not None:
             # scenarios as copies of the batch graph, node offset s * n_nodes
@@ -325,12 +340,29 @@ class BooleanGNN(nn.Module):
             x = self.norm(x + F.dropout(update, p=self.dropout, training=self.training))
         return x if self.switch is None else x.reshape(self.n_scenarios, n_nodes, -1)
 
+    def gene_importance(self) -> torch.Tensor:
+        """Readout weight of each gene `[53]`, summing to 1 (needs `gene_readout`)."""
+        return torch.softmax(self.gene_weight.weight.squeeze(-1), dim=0)
+
+    def weighted_genes(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
+        """Gene-weighted sum of states per graph `[n_graphs, hidden_dim]` (or per scenario)."""
+        weights = self.gene_importance()[batch.node_id].unsqueeze(-1)
+        dim = x.dim() - 2  # node axis: 0, or 1 with scenarios
+        # softmax over the 53 genes, renormalised per graph in case a graph lacks some genes
+        total = scatter(weights, batch.batch, dim=0, dim_size=batch.num_graphs, reduce="sum")
+        weighted = scatter(x * weights, batch.batch, dim=dim, dim_size=batch.num_graphs,
+                           reduce="sum")
+        return weighted / total
+
     def forward(self, batch: Batch) -> torch.Tensor:
         """One logit per graph, shape `[n_graphs]`."""
         x = self.node_states(batch)
         dim = 0 if self.switch is None else 1
-        pooled = torch.cat([scatter(x, batch.batch, dim=dim, dim_size=batch.num_graphs,
-                                    reduce=reduce) for reduce in ("mean", "sum")], dim=-1)
+        summaries = [scatter(x, batch.batch, dim=dim, dim_size=batch.num_graphs, reduce=reduce)
+                     for reduce in ("mean", "sum")]
+        if self.gene_weight is not None:
+            summaries.append(self.weighted_genes(x, batch))
+        pooled = torch.cat(summaries, dim=-1)
         if self.switch is not None:  # combine scenarios: typical and best case
             pooled = torch.cat([pooled.mean(dim=0), pooled.max(dim=0).values], dim=-1)
         return self.readout(pooled).squeeze(-1)

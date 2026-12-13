@@ -1,0 +1,20 @@
+# Same as boolean_gnn_full with another seed: measures run-to-run noise on Kaggle.
+name: boolean_gnn_full_seed43
+seed: 43
+device: cuda          # falls back to cpu when no GPU is found
+use_holdout: false    # final submission: train on all graphs
+validation: random
+model:
+  name: boolean_gnn
+  hidden_dim: 64
+  steps: 6            # update steps, like 6 synchronous Boolean updates
+  dropout: 0.1
+  reverse: false      # Boolean updates flow along edges
+  use_node_id: true
+train:
+  batch_size: 32
+  lr: 0.001
+  weight_decay: 0.0001
+  max_epochs: 600
+  patience: 20
+  val_fraction: 0.1   # share of the training families used only for early stopping
