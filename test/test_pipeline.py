@@ -34,7 +34,7 @@ def test_pipeline(data_dir: Path, tmp_path: Path) -> None:
 
     run_files = {p.name for p in (runs_dir / "tiny").iterdir()}
     assert run_files == {"config.yaml", "manifest.json", "metrics.json", "oof.csv",
-                         "holdout.csv", "test.csv", "history.csv"}
+                         "holdout.csv", "test.csv", "history.csv", "models.pt"}
     assert fileio.read(runs_dir / "tiny" / "manifest.json")["commit"]
     result = fileio.read(subs_dir / "tiny" / "submission.csv")
     sample = fileio.read(data_dir / "sample_submission.csv")

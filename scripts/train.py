@@ -2,7 +2,8 @@
 Train one config with cross-validation and save the run.
 
 Writes `<out>/<config name>/`: `config.yaml`, `manifest.json` (git commit, versions, device),
-`metrics.json`, `oof.csv`, `holdout.csv` (both holdouts, if used), `test.csv` and `history.csv`.
+`metrics.json`, `oof.csv`, `holdout.csv` (both holdouts, if used), `test.csv`, `history.csv`
+and `models.pt` (the fold models' weights, GNNs only).
 Needs the splits from `scripts/prepare_splits.py`. With an `init` key, every fold model starts
 from those pretrained weights (`scripts/pretrain.py`). A model named `rule_counts` is not a GNN:
 a logistic regression on each gene's rule (`features.rule_counts`), scored with family folds.
@@ -71,6 +72,8 @@ def main(argv: list[str] | None = None) -> None:
     for name in ("oof", "test", "history"):
         if name in results:
             fileio.write(results[name], run_dir / f"{name}.csv")
+    if "models" in results:
+        fileio.write(results["models"], run_dir / "models.pt")
     if len(results.get("holdout", [])):
         fileio.write(results["holdout"], run_dir / "holdout.csv")
 

@@ -89,6 +89,11 @@ def test_run_cv(graphs: tuple, monkeypatch: pytest.MonkeyPatch, use_holdout: boo
     assert len(metrics["fold_auroc"]) == 2 and 0 <= metrics["oof_auroc"] <= 1
     assert (metrics["holdout_auroc"] is None) != use_holdout
     assert (metrics["shift_auroc"] is None) != use_holdout
+    states = results["models"]  # fold models, saved for explanations
+    assert len(states) == 2 and all(isinstance(state, dict) for state in states)
+    model = models.build_model(make_config(use_holdout)["model"])
+    model.load_state_dict(states[0])
+    assert next(iter(states[0].values())).device.type == "cpu"
     assert metrics["validation"] == "random"
 
 

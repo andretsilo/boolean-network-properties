@@ -126,6 +126,7 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
       either holdout (empty without holdout)
     - `test`: DataFrame `id`, `prediction` for every test graph
     - `history`: per-epoch training history of all folds (`fold` column added)
+    - `models`: weights of each fold model (CPU state dicts), for explanations
 
     ### Notes:
     GPU training is not bit-for-bit reproducible; a warning is raised when using it.
@@ -151,7 +152,7 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
     holdout_graphs = [train[i] for i in np.flatnonzero(holdout)]
     oof = np.full(len(train), np.nan)
     holdout_pred, test_pred = np.zeros(len(holdout_graphs)), np.zeros(len(test))
-    fold_auroc, histories = [], []
+    fold_auroc, histories, states = [], [], []
     for fold in range(n_folds):
         train_idx = np.flatnonzero((folds != fold) & ~holdout)
         score_idx = np.flatnonzero(folds == fold)
@@ -172,6 +173,7 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
         if holdout_graphs:
             holdout_pred += predict(model, holdout_graphs, device) / n_folds
         test_pred += predict(model, test, device) / n_folds
+        states.append({k: v.cpu() for k, v in model.state_dict().items()})
         print(f"fold {fold}: AUROC {fold_auroc[-1]:.4f}, "
               f"best epoch {int(history.val_auroc.idxmax())} of {len(history)}")
 
@@ -199,4 +201,5 @@ def run_cv(train: list[Data], test: list[Data], splits: pd.DataFrame, config: di
         "holdout": held,
         "test": pd.DataFrame({"id": np.arange(len(test)), "prediction": test_pred}),
         "history": pd.concat(histories, ignore_index=True),
+        "models": states,
     }
