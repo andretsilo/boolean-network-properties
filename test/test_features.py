@@ -1,4 +1,5 @@
 """Tests for features: per-graph structural properties."""
+import numpy as np
 import torch
 from torch_geometric.data import Data
 
@@ -76,3 +77,46 @@ def test_rule_counts() -> None:
     per_type = counts.reshape(8, N_NODES)  # type * 53 + gene
     assert per_type[:, 5].sum() == 2 and per_type[:, 5].max() == 2  # two inputs of one type
     assert per_type[:, 0].sum() == 1 and counts.sum() == 3
+
+
+
+def test_node_features() -> None:
+    """Per-gene features from one network: rule shape, role, circuits, position, dynamics."""
+    # 0 is an input (self-loop only), 1 <-> 2 is a negative 2-cycle, 2 feeds gene 13
+    net = graph([(0, 0, 1, 1, 1), (0, 1, 1, 1, 0), (1, 2, 1, 0, 1), (2, 1, -1, 0, 0),
+                 (2, 13, 1, 1, 0)])
+    table = features.node_features([net, net])
+    assert table.shape == (2, N_NODES, len(features.NODE_FEATURES))
+    col = {name: table[0, :, i] for i, name in enumerate(features.NODE_FEATURES)}
+    assert col["in_type2"][1] == 1 and col["in_type4"][1] == 1  # 0->1 nec, 2->1 inhibiting
+    assert col["out_type1"][1] == 1  # 1->2 sufficient
+    assert col["input"][[0, 1, 13]].tolist() == [1, 0, 0]
+    assert col["output"][[0, 2, 13]].tolist() == [0, 0, 1]
+    assert col["self_loop"][0] == 1 and col["self_loop"][1] == 0
+    assert np.allclose(col["loops2_neg"][[1, 2, 0]], [np.log(2), np.log(2), 0])
+    assert col["loops2_pos"].sum() == 0 and col["loops3_pos"].sum() == 0
+    assert np.isclose(col["loops4_pos"][1], np.log(2))  # 1->2->1->2->1: two inhibitions
+    assert col["feedback_size"][[0, 1, 2]].tolist() == [0, 2, 2]
+    assert np.allclose(col["near_input"][[0, 1, 2, 13, 5]], [1, 0.5, 1 / 3, 0.25, 0])
+    assert np.allclose(col["near_gene13"][[13, 2, 1, 0, 5]], [1, 0.5, 1 / 3, 0.25, 0])
+    assert (col["attractors"] == col["attractors"][0]).all() and col["attractors"][0] > 0
+    assert col["on"][0] == 0.5  # the free input is ON in half of the attractors
+    empty = features.node_features([graph([])])
+    assert empty.shape == (1, N_NODES, len(features.NODE_FEATURES))
+
+
+def test_feature_groups_cover_all() -> None:
+    """Every node feature belongs to exactly one group."""
+    names = [name for group in features.FEATURE_GROUPS.values() for name in group]
+    assert sorted(names) == sorted(features.NODE_FEATURES)
+
+
+def test_attach_node_features(tmp_path) -> None:
+    """Features are computed once, cached, and attached standardised as `x`."""
+    graphs = [graph([(0, 0, 1, 1, 1), (0, 1, 1, 1, 0)]), graph([(2, 3, -1, 0, 1)])]
+    path = tmp_path / "node_features.pt"
+    features.attach_node_features(graphs, path)
+    assert path.exists()
+    x = torch.cat([g.x for g in graphs])
+    assert x.shape == (2 * N_NODES, len(features.NODE_FEATURES))
+    assert torch.allclose(x.mean(0), torch.zeros(x.shape[1]), atol=1e-5)

@@ -109,7 +109,10 @@ def test_typed_conv_matches_rgcn() -> None:
 @pytest.mark.parametrize("config", CONFIGS, ids=lambda p: p.stem)
 def test_configs_build(config: Path, batch: Batch) -> None:
     """Every model config in `configs/` builds and runs on a batch."""
-    model = models.build_model(fileio.read(config)["model"])
+    model_config = fileio.read(config)["model"]
+    if model_config.get("node_features"):
+        batch.x = torch.zeros(batch.num_nodes, model_config["node_features"])
+    model = models.build_model(model_config)
     assert model(batch).shape == (7,)
 
 
@@ -258,3 +261,15 @@ def test_gene_readout_follows_weights() -> None:
     graph = one_graph([(0, 13, 1, 1, 0), (2, 5, 1, 0, 1)])
     states = model.node_states(graph)
     assert torch.allclose(model.weighted_genes(states, graph)[0], states[13], atol=1e-4)
+
+
+def test_boolean_node_features() -> None:
+    """With node features the start state depends on them; without, the model is unchanged."""
+    torch.manual_seed(0)
+    model = models.BooleanGNN(hidden_dim=8, steps=2, node_features=3).eval()
+    batch = one_graph([(0, 2, 1, 1, 0), (1, 2, 1, 0, 1)])
+    batch.x = torch.zeros(data.N_NODES, 3)
+    base = model(batch)
+    batch.x[2, 0] = 1.0
+    assert not torch.allclose(base, model(batch))
+    assert models.BooleanGNN(hidden_dim=8).feature_proj is None

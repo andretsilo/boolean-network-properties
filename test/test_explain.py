@@ -53,3 +53,12 @@ def test_without_part() -> None:
         during = training.predict(model, [graph], CPU)
     assert not np.allclose(before, during)
     assert np.allclose(training.predict(model, [graph], CPU), before)
+
+
+def test_mask_features() -> None:
+    """Masked columns are set to 0 (the mean after standardising); originals are untouched."""
+    graph = small_graph()
+    graph.x = torch.ones(53, 4)
+    masked = explain.mask_features([graph], [1, 3])
+    assert masked[0].x[:, [1, 3]].abs().sum() == 0 and masked[0].x[:, [0, 2]].eq(1).all()
+    assert graph.x.eq(1).all()

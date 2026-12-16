@@ -1,10 +1,11 @@
 """
 Explain trained models by editing their inputs or switching off parts of them.
 
-`edit_edge` changes one edge of a graph (removes it, or flips its necessary or sufficient flag)
-and `edge_effects` measures how much each such edit moves the predicted probability of psi,
-averaged over fold models. `without_part` switches off one part of the Boolean update (AND, OR
-or sum) of a `BooleanGNN`, to see what the model relies on.
+`mask_features` sets chosen node-feature columns to 0 (their mean, as features are standardised),
+to measure what a feature group adds. `edit_edge` changes one edge of a graph (removes it, or
+flips its necessary or sufficient flag) and `edge_effects` measures how much each such edit moves
+the predicted probability of psi, averaged over fold models. `without_part` switches off one
+part of the Boolean update (AND, OR or sum) of a `BooleanGNN`, to see what the model relies on.
 """
 from contextlib import contextmanager
 from typing import Iterator
@@ -68,3 +69,13 @@ def without_part(model: nn.Module, part: str) -> Iterator[nn.Module]:
     finally:
         with torch.no_grad():
             weight.copy_(saved)
+
+
+def mask_features(graphs: list[Data], columns: list[int]) -> list[Data]:
+    """Copies of `graphs` with node-feature columns `columns` of `x` set to 0."""
+    masked = []
+    for graph in graphs:
+        copy = graph.clone()
+        copy.x[:, columns] = 0
+        masked.append(copy)
+    return masked

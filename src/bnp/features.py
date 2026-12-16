@@ -9,12 +9,15 @@ Fixed-length representations (`typed_edges`, `signed_influence`, `type_degrees`)
 node pairs as `source * 53 + target` and are used by the linear probe (`baselines`).
 """
 from itertools import product
+from pathlib import Path
 
 import networkx as nx
 import numpy as np
 import pandas as pd
+import torch
 from torch_geometric.data import Data
 
+from bnp import dynamics, fileio
 from bnp.data import N_NODES, edge_types
 
 EDGE_TYPES = [f"edges_{sign}_nec{nec}_suf{suf}"
@@ -129,3 +132,107 @@ def rule_counts(graphs: list[Data]) -> np.ndarray:
     - `float32 [n_graphs, 8 * 53]`, indexed `type * 53 + gene`
     """
     return type_degrees(graphs)[:, :8 * N_NODES]
+
+
+
+GATE_GENE = 13  # edits of edges into this gene switch psi most often (notebook 05)
+LOOP_LENGTHS = range(2, 7)
+NODE_FEATURES = (
+    [f"in_type{t}" for t in range(8)] + [f"out_type{t}" for t in range(8)]
+    + ["input", "output", "self_loop", "self_loop_sign"]
+    + [f"loops{k}_{s}" for k in LOOP_LENGTHS for s in ("pos", "neg")] + ["feedback_size"]
+    + ["near_input", "near_gene13"]
+    + dynamics.GENE_DYNAMICS + dynamics.GRAPH_DYNAMICS)
+
+
+FEATURE_GROUPS = {
+    "rule shape": NODE_FEATURES[:16],
+    "role": NODE_FEATURES[16:20],
+    "circuits": NODE_FEATURES[20:31],
+    "position": NODE_FEATURES[31:33],
+    "gene dynamics": dynamics.GENE_DYNAMICS,
+    "network dynamics": dynamics.GRAPH_DYNAMICS,
+}
+
+
+def node_features(graphs: list[Data]) -> np.ndarray:
+    """
+    Per-gene features of each network, computed from its own wiring (names in `NODE_FEATURES`).
+
+    - rule shape: incoming / outgoing edges per edge type (`in_type*`, `out_type*`)
+    - role: input (self-loop, no other regulator), output (regulates no other gene), self-loop
+    - circuits: log(1 + number) of positive and negative closed walks of length 2-6 through the
+      gene (cycles for lengths 2-3), and the size of its feedback component (0 outside cycles)
+    - position: 1 / (1 + steps) from the nearest input and to `GATE_GENE` (0 when unreachable)
+    - dynamics: the gene's attractor summary and the network's attractor counts (log scale),
+      from `dynamics.attractor_features`
+
+    ### Outputs:
+    - `float32 [n_graphs, 53, len(NODE_FEATURES)]`
+    """
+    table = np.zeros((len(graphs), N_NODES, len(NODE_FEATURES)), dtype=np.float32)
+    degrees = np.reshape(type_degrees(graphs), (len(graphs), 16, N_NODES))
+    table[:, :, :16] = degrees.transpose(0, 2, 1)
+    for row, graph in enumerate(graphs):
+        gene, net = dynamics.attractor_features(graph)
+        table[row, :, 16:] = np.hstack([wiring_properties(graph), gene,
+                                        np.tile(np.log1p(net), (N_NODES, 1))])
+    return table
+
+
+def wiring_properties(graph: Data) -> np.ndarray:
+    """Role, circuit and position columns of `NODE_FEATURES`, `[53, 17]`."""
+    source, target = graph.edge_index.numpy()
+    sign = graph.edge_attr[:, 0].numpy()
+    loop = source == target
+    signed = np.zeros((N_NODES, N_NODES))
+    signed[source[~loop], target[~loop]] = sign[~loop]
+    linked = (signed != 0).astype(float)
+    self_loop, loop_sign = np.zeros(N_NODES), np.zeros(N_NODES)
+    self_loop[source[loop]], loop_sign[source[loop]] = 1, sign[loop]
+    is_input = (self_loop > 0) & (linked.sum(0) == 0)
+    columns = [is_input, linked.sum(1) == 0, self_loop, loop_sign]
+
+    # a closed walk is positive when it has an even number of inhibitions: count both signs
+    walks, signed_walks = np.eye(N_NODES), np.eye(N_NODES)
+    for length in range(1, max(LOOP_LENGTHS) + 1):
+        walks, signed_walks = walks @ linked, signed_walks @ signed
+        if length in LOOP_LENGTHS:
+            total, net = np.diagonal(walks), np.diagonal(signed_walks)
+            columns += [np.log1p((total + net) / 2), np.log1p((total - net) / 2)]
+
+    digraph = nx.DiGraph()
+    digraph.add_nodes_from(range(N_NODES))
+    digraph.add_edges_from(zip(source[~loop].tolist(), target[~loop].tolist()))
+    feedback = np.zeros(N_NODES)
+    for component in nx.strongly_connected_components(digraph):
+        if len(component) > 1:
+            feedback[list(component)] = len(component)
+    from_input = nx.multi_source_dijkstra_path_length(digraph, set(np.flatnonzero(is_input))) \
+        if is_input.any() else {}
+    to_gate = nx.single_source_shortest_path_length(digraph.reverse(), GATE_GENE)
+
+    def nearness(steps: dict) -> np.ndarray:
+        return np.array([1 / (1 + steps[v]) if v in steps else 0.0 for v in range(N_NODES)])
+
+    columns += [feedback, nearness(from_input), nearness(to_gate)]
+    return np.array(columns, dtype=np.float64).T
+
+
+def attach_node_features(graphs: list[Data], path: str | Path) -> None:
+    """
+    Set `graph.x` to the per-gene features, standardised over all given graphs.
+
+    Features are computed once and cached at `path` (the cache must belong to these graphs, in
+    this order). Pass train and test graphs together: no labels are used.
+    """
+    path = Path(path)
+    if path.exists():
+        table = fileio.read(path)
+    else:
+        print(f"computing node features for {len(graphs)} graphs (cached in {path})")
+        table = torch.from_numpy(node_features(graphs))
+        fileio.write(table, path)
+    table = (table - table.mean((0, 1))) / (table.std((0, 1)) + 1e-6)
+    for graph, x in zip(graphs, table):
+        graph.x = x

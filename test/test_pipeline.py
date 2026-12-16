@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from bnp import fileio
+from bnp import features, fileio
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -97,3 +97,21 @@ def test_rule_model_run(data_dir: Path, tmp_path: Path) -> None:
     result = fileio.read(tmp_path / "subs" / "rules" / "submission.csv")
     assert result.Label.between(0, 1).all()
     assert len(result) == len(fileio.read(data_dir / "sample_submission.csv"))
+
+
+def test_node_features_run(data_dir: Path, tmp_path: Path) -> None:
+    """A Boolean GNN with per-gene features trains through the script; features are cached."""
+    config = {"name": "feat", "seed": 0, "device": "cpu", "use_holdout": False,
+              "model": {"name": "boolean_gnn", "hidden_dim": 8, "steps": 2,
+                        "node_features": len(features.NODE_FEATURES)},
+              "train": {"batch_size": 16, "lr": 0.01, "weight_decay": 0.0, "max_epochs": 1,
+                        "patience": 1, "val_fraction": 0.25}}
+    config_path = fileio.write(config, tmp_path / "feat.yaml")
+    run_script("prepare_splits.py", "--data-dir", data_dir, "--out", tmp_path / "splits",
+               "--folds", 2, "--holdout-fraction", 0.2, "--family-distance", 5)
+    run_script("train.py", "--config", config_path, "--data-dir", data_dir,
+               "--splits", tmp_path / "splits" / "splits.csv", "--out", tmp_path / "runs",
+               "--features", tmp_path / "node_features.pt")
+    cached = fileio.read(tmp_path / "node_features.pt")
+    assert cached.shape[1:] == (53, len(features.NODE_FEATURES))
+    assert fileio.read(tmp_path / "runs" / "feat" / "test.csv").prediction.between(0, 1).all()

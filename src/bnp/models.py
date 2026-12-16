@@ -271,6 +271,8 @@ class BooleanGNN(nn.Module):
       a hidden edge uses it and joins neither the AND nor the OR part
     - `gene_readout`: one learned weight per gene (softmax over genes); the weighted sum of gene
       states joins the graph summary (see `gene_importance`)
+    - `node_features`: number of per-gene features in `batch.x` (see `features.node_features`);
+      a linear map of them is added to the identity, so it is re-injected at every step
     """
     # one attribute per option keeps the forward pass readable
     # pylint: disable=too-many-instance-attributes,too-many-arguments,too-many-positional-arguments
@@ -278,11 +280,12 @@ class BooleanGNN(nn.Module):
     def __init__(self, hidden_dim: int = 64, steps: int = 6, dropout: float = 0.1,
                  reverse: bool = False, use_node_id: bool = True, scenarios: bool = False,
                  input_bits: int = 4, mask_slot: bool = False,
-                 gene_readout: bool = False) -> None:
+                 gene_readout: bool = False, node_features: int = 0) -> None:
         super().__init__()
         n_relations = (2 * N_EDGE_TYPES if reverse else N_EDGE_TYPES) + int(mask_slot)
         self.hidden_type = n_relations - 1 if mask_slot else None
         self.node_emb = nn.Embedding(N_NODES if use_node_id else 1, hidden_dim)
+        self.feature_proj = nn.Linear(node_features, hidden_dim) if node_features else None
         self.conv = LogicConv(hidden_dim, n_relations)
         self.norm = nn.LayerNorm(hidden_dim)
         self.switch = nn.Embedding(2, hidden_dim) if scenarios else None  # OFF, ON
@@ -311,6 +314,8 @@ class BooleanGNN(nn.Module):
         use_node_id = self.node_emb.num_embeddings == N_NODES
         ids = batch.node_id if use_node_id else torch.zeros_like(batch.node_id)
         identity = self.node_emb(ids)
+        if self.feature_proj is not None:
+            identity = identity + self.feature_proj(batch.x)
         edge_index, types = batch.edge_index, edge_types(batch.edge_attr)
         necessary, sufficient = batch.edge_attr[:, 1] > 0, batch.edge_attr[:, 2] > 0
         hidden = getattr(batch, "edge_mask", None)

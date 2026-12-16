@@ -4,7 +4,8 @@ Graph learning toolbox for predicting Boolean network properties.
 Modules:
 - `fileio`: the only module that reads and writes files (pt, csv, yaml, json).
 - `data`: load the competition graphs, duplicate groups, folds and the two holdouts.
-- `features`: structural properties per graph (edge types, self-loops, signed feedback loops).
+- `dynamics`: Boolean rules rebuilt from the edge flags and attractor summaries (mpbn).
+- `features`: structural properties per graph, per-gene features for the models.
 - `models`: GNN models sharing one interface (baseline, relational, recurrent Boolean-logic GNN).
 - `baselines`: linear probe scoring fixed graph representations on every validation part.
 - `training`: train with early stopping, cross-validation, predictions and metrics.

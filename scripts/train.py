@@ -7,6 +7,8 @@ and `models.pt` (the fold models' weights, GNNs only).
 Needs the splits from `scripts/prepare_splits.py`. With an `init` key, every fold model starts
 from those pretrained weights (`scripts/pretrain.py`). A model named `rule_counts` is not a GNN:
 a logistic regression on each gene's rule (`features.rule_counts`), scored with family folds.
+A model with `node_features` gets per-gene features (`features.node_features`, cached in
+`--features`), standardised over all train and test genes.
 
 Usage: python scripts/train.py --config configs/baseline.yaml
 """
@@ -49,6 +51,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--splits", type=Path, default=Path("artifacts/splits/splits.csv"))
     parser.add_argument("--out", type=Path, default=Path("artifacts/runs"))
+    parser.add_argument("--features", type=Path,
+                        default=Path("artifacts/features/node_features.pt"))
     args = parser.parse_args(argv)
 
     config = fileio.read(args.config)
@@ -56,6 +60,8 @@ def main(argv: list[str] | None = None) -> None:
     print(f"run {config['name']} on {device}")
     train, test = data.load_dataset(args.data_dir)
     splits = fileio.read(args.splits)
+    if config["model"].get("node_features"):
+        features.attach_node_features(train + test, args.features)
     if config["model"]["name"] == "rule_counts":
         results = train_rules(train, test, splits, config)
     else:

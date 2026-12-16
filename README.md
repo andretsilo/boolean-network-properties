@@ -1,60 +1,75 @@
 # Predicting Boolean network properties with graph learning
 
 Course project (*Analysis of Complex Networks*, University of Luxembourg), run as a Kaggle
-competition: from the wiring of a Boolean network model of colorectal cancer cells (53 nodes,
-directed edges typed by sign / necessary / sufficient), predict whether it has a dynamical
-property psi. Metric: ROC AUC.
+competition. Each sample is a Boolean network on 53 nodes, given as a directed graph whose edges
+have three features (sign, necessary, sufficient). The task is to predict whether the network has
+a property psi. Metric: ROC AUC.
+
+Final model: a Boolean-logic GNN (necessary inputs combined with a minimum, sufficient inputs with
+a maximum, one shared step applied 6 times) with 41 features per node, among them attractors
+computed with mpbn. Public AUROC 0.948. Details are in `report/report.tex`.
 
 ## Setup
 
-Python 3.12. Install PyTorch for your hardware first (this project uses AMD ROCm wheels on
-Windows; any CUDA or CPU build works), then:
+Python 3.12. Install PyTorch for your hardware first (CPU, CUDA or ROCm build from pytorch.org),
+then:
 
 ```bash
 pip install -r requirements.txt
 pip install -e .
 ```
 
-Put the competition files in `data/` (`train_graphs.pt`, `train_labels.csv`, `test_graphs.pt`,
-`sample_submission.csv`).
+Put the competition files in `data/`: `train_graphs.pt`, `train_labels.csv`, `test_graphs.pt`,
+`sample_submission.csv`.
 
-## How to run
+## Reproduce the final submission
 
 ```bash
-# 1. validation splits, once (grouped folds + test-like and edge-shift holdouts)
+# 1. validation splits (folds keep copies and families together)
 python scripts/prepare_splits.py
 
-# 2. cross-validate a model config -> artifacts/runs/<name>/
-python scripts/train.py --config configs/baseline_node_id.yaml
+# 2. train 5 fold models on all 8000 graphs -> artifacts/runs/boolean_gnn_features_full/
+#    the first run also computes the node features (a few minutes, cached in artifacts/features/)
+python scripts/train.py --config configs/boolean_gnn_features_full.yaml
 
-# 3. Kaggle file -> artifacts/submissions/<name>/submission.csv
-python scripts/make_submission.py --run artifacts/runs/baseline_node_id
+# 3. Kaggle file -> artifacts/submissions/boolean_gnn_features_full/submission.csv
+python scripts/make_submission.py --run artifacts/runs/boolean_gnn_features_full
 ```
 
-Every run stores its config, git commit, metrics and predictions, so each submission is
-reproducible.
+Every run saves its config, git commit, library versions, metrics, predictions and fold models.
+The config sets `device: cuda` and falls back to CPU when no GPU is found. GPU training is not
+bit-for-bit repeatable, so a new run gives slightly different predictions.
 
-## Validation
+Any other model in `configs/` is trained the same way. Configs ending in `_full` train on all
+graphs (used for Kaggle); `_family` configs score a model with family cross-validation.
 
-Many train graphs are exact duplicates and about half of the test set has wirings unlike the
-training set (see `notebooks/01_eda.ipynb`). Every model is therefore scored three times:
+## Tests
 
-- **CV AUROC**: 5-fold cross-validation where duplicates share a fold.
-- **Test-like AUROC**: on the 10% of train graphs that look most like the test set.
-- **Edge-shift AUROC**: on the 10% of train graphs with the most "shifted" edges (common in test,
-  rare in train), never trained on. It measures extrapolation to unseen edges and is harsher than
-  Kaggle (see `experiments/02-shift-validation/OUTCOME.md`).
+```bash
+python -m pytest test
+```
 
-Both holdouts are excluded from training during experiments; final submissions train on all
-graphs.
+The tests use tiny synthetic graphs and do not need the competition data.
 
 ## Repository
 
 ```text
-src/bnp/       library: fileio, data, models, training, submission
-scripts/       entry points (prepare_splits, train, make_submission, check_gpu)
+src/bnp/       library
+  fileio.py      the only module that reads and writes files
+  data.py        load graphs and labels, edge types, folds, families
+  features.py    per-node features (rule shape, role, circuits, position, attractors)
+  dynamics.py    rebuild Boolean rules from edge flags, attractors with mpbn
+  models.py      GNNs (baseline, relational, Boolean-logic)
+  baselines.py   logistic regression references
+  training.py    training loop, cross-validation, predictions
+  pretraining.py self-supervised pretraining on hidden edge types (experiment M7)
+  ensemble.py    rank blending of submissions
+  explain.py     edge edits, feature masking, ablation of the AND/OR/sum parts
+  submission.py  predictions -> Kaggle CSV
+scripts/       entry points: prepare_splits, train, make_submission, pretrain, blend, check_gpu
 configs/       one YAML per model run
-experiments/   one folder per experiment: purpose, outcome
-notebooks/     analyses (EDA)
-test/          pytest suite on tiny synthetic graphs: python -m pytest
+experiments/   one folder per experiment: PURPOSE.md (hypothesis) and OUTCOME.md (result)
+notebooks/     analyses used in the report (01 EDA to 10 feature importance)
+test/          pytest suite
+report/        report and slides (LaTeX)
 ```
